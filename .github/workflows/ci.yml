@@ -108,12 +108,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify requirements.lock is up to date
+      - name: Install uv
         run: |
-          python -m pip install --upgrade "pip<27"
-          pip install pip-tools==7.5.3
-          pip-compile --strip-extras --resolver=backtracking --output-file requirements.lock requirements.in
-          git diff --exit-code requirements.lock
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Verify requirements.lock is consistent with requirements.in
+        run: scripts/compile-lockfile.sh --check
 
   performance-smoke:
     runs-on: ubuntu-latest
