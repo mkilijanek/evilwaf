@@ -26,7 +26,14 @@ class OriginMorePathsTest(unittest.IsolatedAsyncioTestCase):
                 return False
 
             def getpeercert(self):
-                return {"subjectAltName": [("DNS", "*.example.com")]}
+                # A real certificate lists the apex next to the wildcard;
+                # "*.example.com" alone does not cover "example.com".
+                return {
+                    "subjectAltName": [
+                        ("DNS", "example.com"),
+                        ("DNS", "*.example.com"),
+                    ]
+                }
 
         class Ctx:
             check_hostname = False
