@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import datetime
-import gzip
 import ipaddress
 import os
 import re
@@ -1019,18 +1018,10 @@ class Interceptor:
             spool_path=record_spool_path,
             spool_max_bytes=record_spool_max_bytes,
         )
-        # Compatibility aliases for existing tests and callbacks.
+        # H2SessionHandler writes into the record buffer directly, so it needs
+        # the deque and its lock. Everything else goes through _record_store.
         self._records = self._record_store.buffer
         self._records_lock = self._record_store.buffer_lock
-        self._record_spool_path = self._record_store.spool_path
-        self._record_spool_max_bytes = self._record_store.spool_max_bytes
-        self._record_spool_lock = self._record_store.spool_lock
-        self._record_spool_fp = self._record_store.spool_fp
-        self._metrics_lock = self._record_store.metrics_lock
-        self._started_at = self._record_store.started_at
-        self._total_records = self._record_store.total_records
-        self._total_passed = self._record_store.total_passed
-        self._total_blocked = self._record_store.total_blocked
 
         self._proxy_rotator = ProxyRotator(proxy_urls=upstream_proxies) if upstream_proxies else None
 
@@ -1152,92 +1143,28 @@ class Interceptor:
             pass
 
     def get_records(self) -> List[ProxyRecord]:
-        if hasattr(self, "_record_store"):
-            return self._record_store.get_records()
-        with self._records_lock:
-            return list(self._records)
+        return self._record_store.get_records()
 
     def clear_records(self):
-        if hasattr(self, "_record_store"):
-            self._record_store.clear()
-            return
-        with self._records_lock:
-            self._records.clear()
+        self._record_store.clear()
 
     def export_ca_certificates(self, export_dir: Optional[str] = None) -> Dict[str, str]:
         return self.ca.export_ca_certificates(export_dir)
 
-    @staticmethod
-    def _serialize_record(record: ProxyRecord) -> Dict[str, Any]:
-        return RecordStore.serialize_record(record)
-
     def _spill_record(self, record: ProxyRecord):
-        if hasattr(self, "_record_store"):
-            self._record_store.spill_record(record)
-            self._record_spool_fp = self._record_store.spool_fp
-            return
-        fp = getattr(self, "_record_spool_fp", None)
-        if fp:
-            fp.write(str(self._serialize_record(record)) + "\n")
-            fp.flush()
+        self._record_store.spill_record(record)
 
     def _rotate_spool_if_needed_unlocked(self):
-        if hasattr(self, "_record_store"):
-            self._record_store._rotate_spool_if_needed_unlocked()
-            self._record_spool_fp = self._record_store.spool_fp
-            return
-        spool_path = getattr(self, "_record_spool_path", None)
-        if not spool_path:
-            return
-        fp = getattr(self, "_record_spool_fp", None)
-        if not fp:
-            return
-        try:
-            size = os.path.getsize(spool_path)
-        except OSError:
-            return
-        max_bytes = getattr(self, "_record_spool_max_bytes", 50 * 1024 * 1024)
-        if size < max_bytes:
-            return
-
-        fp.close()
-        rotated = f"{spool_path}.1"
-        gz_path = f"{rotated}.gz"
-        with contextlib.suppress(OSError):
-            os.remove(gz_path)
-        with contextlib.suppress(OSError):
-            os.remove(rotated)
-        os.replace(spool_path, rotated)
-        with open(rotated, "rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
-            dst.write(src.read())
-        with contextlib.suppress(OSError):
-            os.remove(rotated)
-        self._record_spool_fp = open(spool_path, "a", encoding="utf-8")
+        self._record_store._rotate_spool_if_needed_unlocked()
 
     def get_spooled_records(self, limit: int = 200) -> List[Dict[str, Any]]:
-        if hasattr(self, "_record_store"):
-            return self._record_store.get_spooled_records(limit=limit)
-        return []
+        return self._record_store.get_spooled_records(limit=limit)
 
     def get_metrics(self) -> Dict[str, Any]:
-        if hasattr(self, "_record_store"):
-            return self._record_store.get_metrics()
-        return {}
+        return self._record_store.get_metrics()
 
     def _append_record(self, record: ProxyRecord):
-        if hasattr(self, "_record_store"):
-            self._record_store.append(record)
-            self._record_spool_fp = self._record_store.spool_fp
-            return
-        records = getattr(self, "_records", None)
-        if records is None:
-            return
-        lock = getattr(self, "_records_lock", None)
-        if lock:
-            with lock:
-                records.append(record)
-        else:
-            records.append(record)
+        self._record_store.append(record)
 
     def start(self):
         self._running = True
@@ -1434,19 +1361,7 @@ class Interceptor:
         if self._server:
             self._server.shutdown()
             self._server.server_close()
-        if hasattr(self, "_record_store"):
-            self._record_store.close()
-            self._record_spool_fp = self._record_store.spool_fp
-        else:
-            spool_fp = getattr(self, "_record_spool_fp", None)
-            spool_lock = getattr(self, "_record_spool_lock", None)
-            if spool_fp:
-                if spool_lock:
-                    with spool_lock:
-                        spool_fp.close()
-                else:
-                    spool_fp.close()
-                self._record_spool_fp = None
+        self._record_store.close()
         self.ca.cleanup()
 
     def is_running(self) -> bool:

@@ -1,4 +1,3 @@
-import io
 import json
 import tempfile
 import threading
@@ -12,6 +11,7 @@ install_dependency_stubs()
 
 import core.interceptor as i
 from core.record_store import RecordStore
+import core.record_store as rs
 
 
 class RecordSpoolTest(unittest.TestCase):
@@ -51,11 +51,11 @@ class RecordSpoolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = f"{d}/x.jsonl"
             store2 = RecordStore(record_limit=1000, spool_path=p)
-            with mock.patch.object(i.os.path, "getsize", side_effect=OSError("x")):
+            with mock.patch.object(rs.os.path, "getsize", side_effect=OSError("x")):
                 store2._rotate_spool_if_needed_unlocked()
             with open(f"{p}.1.gz", "wb") as _:
                 pass
-            with mock.patch.object(i.gzip, "open", side_effect=OSError("x")):
+            with mock.patch.object(rs.gzip, "open", side_effect=OSError("x")):
                 out = store2.get_spooled_records(limit=5)
             self.assertIsInstance(out, list)
             store2.close()
@@ -89,132 +89,111 @@ class RecordSpoolTest(unittest.TestCase):
             self.assertEqual(payload["status_code"], 200)
             inter.stop()
 
-    def test_spill_and_append_fallback_paths(self):
-        inter = i.Interceptor.__new__(i.Interceptor)
-        inter._record_spool_fp = None
-        inter._record_spool_lock = None
-        inter._spill_record(i.ProxyRecord())
-
-        inter._record_spool_fp = io.StringIO()
-        inter._record_spool_lock = None
-        rec = i.ProxyRecord(
-            request=i.InterceptedRequest(timestamp=3.0, method="GET", host="nolock.example", path="/"),
-            response=i.InterceptedResponse(status_code=201, response_time=0.05),
-            passed=True,
-        )
-        inter._spill_record(rec)
-        self.assertIn("nolock.example", inter._record_spool_fp.getvalue())
-
-        inter2 = i.Interceptor.__new__(i.Interceptor)
-        inter2._records = None
-        inter2._records_lock = None
-        inter2._record_spool_fp = None
-        inter2._record_spool_lock = None
-        inter2._append_record(i.ProxyRecord())
-
-        inter3 = i.Interceptor.__new__(i.Interceptor)
-        inter3._records = i.deque(maxlen=1)
-        inter3._records_lock = None
-        inter3._record_spool_fp = io.StringIO()
-        inter3._record_spool_lock = None
-        inter3._append_record(
-            i.ProxyRecord(
-                request=i.InterceptedRequest(timestamp=4.0, method="GET", host="first.example"),
-                response=i.InterceptedResponse(status_code=202),
-            )
-        )
-        inter3._append_record(
-            i.ProxyRecord(
-                request=i.InterceptedRequest(timestamp=5.0, method="GET", host="second.example"),
-                response=i.InterceptedResponse(status_code=203),
-            )
-        )
-        self.assertEqual(inter3._records[0].request.host, "second.example")
-
-    def test_rotate_and_read_guard_branches(self):
-        inter = i.Interceptor.__new__(i.Interceptor)
-        inter._record_spool_path = None
-        inter._record_spool_fp = io.StringIO()
-        inter._record_spool_max_bytes = 1024
-        inter._rotate_spool_if_needed_unlocked()
-
-        inter2 = i.Interceptor.__new__(i.Interceptor)
-        inter2._record_spool_path = "/tmp/no-file.jsonl"
-        inter2._record_spool_fp = None
-        inter2._record_spool_max_bytes = 1024
-        inter2._rotate_spool_if_needed_unlocked()
-
-        inter3 = i.Interceptor.__new__(i.Interceptor)
-        inter3._record_spool_path = "/tmp/no-file.jsonl"
-        inter3._record_spool_fp = io.StringIO()
-        inter3._record_spool_max_bytes = 1024
-        with mock.patch.object(i.os.path, "getsize", side_effect=OSError("x")):
-            inter3._rotate_spool_if_needed_unlocked()
-
+    def test_spill_record_writes_jsonl(self):
+        # The Interceptor fallback this replaces wrote str(dict) - Python repr
+        # with single quotes - rather than JSON. RecordStore writes real JSONL,
+        # and a test now asserts that instead of pinning the broken format.
         with tempfile.TemporaryDirectory() as d:
-            p = f"{d}/rotate.jsonl"
-            with open(p, "w", encoding="utf-8") as f:
-                f.write("x\n")
-            inter3b = i.Interceptor.__new__(i.Interceptor)
-            inter3b._record_spool_path = p
-            inter3b._record_spool_fp = open(p, "a", encoding="utf-8")
-            inter3b._record_spool_max_bytes = 1
-            inter3b._rotate_spool_if_needed_unlocked()
-            self.assertTrue(i.os.path.exists(f"{p}.1.gz"))
-            inter3b._record_spool_fp.close()
-
-            p_small = f"{d}/small.jsonl"
-            with open(p_small, "w", encoding="utf-8") as f:
-                f.write("x")
-            inter3c = i.Interceptor.__new__(i.Interceptor)
-            inter3c._record_spool_path = p_small
-            inter3c._record_spool_fp = open(p_small, "a", encoding="utf-8")
-            inter3c._record_spool_max_bytes = 1024
-            inter3c._rotate_spool_if_needed_unlocked()
-            self.assertFalse(i.os.path.exists(f"{p_small}.1.gz"))
-            inter3c._record_spool_fp.close()
-
-        inter4 = i.Interceptor.__new__(i.Interceptor)
-        inter4._record_spool_path = None
-        self.assertEqual(inter4.get_spooled_records(), [])
-
-        with tempfile.TemporaryDirectory() as d:
-            p = f"{d}/records.jsonl"
-            with open(p, "w", encoding="utf-8") as f:
-                f.write("\n")
-                f.write("{badjson}\n")
-                f.write('{"ok":1}\n')
-
-            inter5 = i.Interceptor.__new__(i.Interceptor)
-            inter5._record_spool_path = p
-            out = inter5.get_spooled_records(limit=5)
-            self.assertEqual(out, [])
-
-            store = RecordStore(record_limit=1000, spool_path=p)
-            out_store = store.get_spooled_records(limit=5)
-            self.assertEqual(out_store[-1]["ok"], 1)
+            path = f"{d}/spill.jsonl"
+            store = RecordStore(record_limit=1000, spool_path=path)
+            store.spill_record(
+                i.ProxyRecord(
+                    request=i.InterceptedRequest(
+                        timestamp=3.0, method="GET", host="spill.example", path="/"
+                    ),
+                    response=i.InterceptedResponse(status_code=201, response_time=0.05),
+                    passed=True,
+                )
+            )
             store.close()
+            with open(path, encoding="utf-8") as fh:
+                lines = [ln for ln in fh.read().splitlines() if ln.strip()]
+            self.assertEqual(len(lines), 1)
+            payload = json.loads(lines[0])
+            self.assertEqual(payload["host"], "spill.example")
+            self.assertEqual(payload["status_code"], 201)
+            self.assertTrue(payload["passed"])
 
-            inter6 = i.Interceptor.__new__(i.Interceptor)
-            inter6._record_spool_path = p
-            with open(f"{p}.1.gz", "wb") as _:
-                pass
-            with mock.patch.object(i.gzip, "open", side_effect=OSError("x")):
-                out2 = inter6.get_spooled_records(limit=5)
-            self.assertIsInstance(out2, list)
+    def test_spill_record_without_spool_is_a_no_op(self):
+        store = RecordStore(record_limit=1000, spool_path=None)
+        store.spill_record(i.ProxyRecord())
+        self.assertEqual(store.get_spooled_records(), [])
+        store.close()
 
-    def test_interceptor_fallback_metrics_and_stop_with_lock(self):
+    def test_append_counts_every_record(self):
+        store = RecordStore(record_limit=1000)
+        for n, (passed, blocked) in enumerate(
+            [(True, False), (False, True), (True, False)]
+        ):
+            store.append(
+                i.ProxyRecord(
+                    request=i.InterceptedRequest(host=f"h{n}.example"),
+                    response=i.InterceptedResponse(status_code=200),
+                    passed=passed,
+                    blocked=blocked,
+                )
+            )
+        self.assertEqual(len(store.get_records()), 3)
+        metrics = store.get_metrics()
+        self.assertEqual(metrics["total_records"], 3)
+        self.assertEqual(metrics["passed_records"], 2)
+        self.assertEqual(metrics["blocked_records"], 1)
+        store.close()
+
+    def test_rotation_guard_branches(self):
+        # No spool configured: rotation is a no-op.
+        store = RecordStore(record_limit=1000, spool_path=None)
+        store._rotate_spool_if_needed_unlocked()
+        store.close()
+
+        with tempfile.TemporaryDirectory() as d:
+            # Under the size threshold: nothing is rotated.
+            small = f"{d}/small.jsonl"
+            store_small = RecordStore(
+                record_limit=1000, spool_path=small, spool_max_bytes=1024 * 1024
+            )
+            store_small.spill_record(i.ProxyRecord())
+            store_small._rotate_spool_if_needed_unlocked()
+            self.assertFalse(i.os.path.exists(f"{small}.1.gz"))
+            store_small.close()
+
+            # Over the threshold: the spool is rotated and compressed.
+            # spool_max_bytes is floored at 1024 by the store, so write enough
+            # records to actually cross it rather than relying on a tiny cap.
+            big = f"{d}/big.jsonl"
+            store_big = RecordStore(record_limit=1000, spool_path=big, spool_max_bytes=1)
+            for n in range(30):
+                store_big.spill_record(
+                    i.ProxyRecord(
+                        request=i.InterceptedRequest(
+                            timestamp=float(n), host="rotate.example", path=f"/{n}"
+                        ),
+                        response=i.InterceptedResponse(status_code=200),
+                    )
+                )
+            store_big._rotate_spool_if_needed_unlocked()
+            self.assertTrue(i.os.path.exists(f"{big}.1.gz"))
+            with gzip.open(f"{big}.1.gz", "rt", encoding="utf-8") as fh:
+                self.assertIn("rotate.example", fh.read())
+            store_big.close()
+
+            # An unreadable spool must not raise.
+            store_err = RecordStore(record_limit=1000, spool_path=f"{d}/err.jsonl")
+            with mock.patch.object(rs.os.path, "getsize", side_effect=OSError("x")):
+                store_err._rotate_spool_if_needed_unlocked()
+            store_err.close()
+
+    def test_stop_is_idempotent_and_closes_the_store(self):
         inter = i.Interceptor.__new__(i.Interceptor)
-        self.assertEqual(inter.get_metrics(), {})
-
-        inter2 = i.Interceptor.__new__(i.Interceptor)
-        inter2._running = True
-        inter2._server = None
-        inter2._record_spool_fp = io.StringIO()
-        inter2._record_spool_lock = threading.Lock()
-        inter2.ca = mock.Mock()
-        inter2.stop()
-        inter2.ca.cleanup.assert_called_once()
+        inter._running = True
+        inter._server = None
+        inter._record_store = RecordStore(record_limit=1000)
+        inter.ca = mock.Mock()
+        inter.stop()
+        self.assertFalse(inter._running)
+        inter.ca.cleanup.assert_called_once()
+        # A second stop must not raise on an already-closed store.
+        inter.stop()
 
     def test_interceptor_record_store_delegation_paths(self):
         with tempfile.TemporaryDirectory() as d:
@@ -238,12 +217,12 @@ class RecordSpoolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = f"{d}/x.jsonl"
             store2 = RecordStore(record_limit=1000, spool_path=p)
-            with mock.patch.object(i.os.path, "getsize", side_effect=OSError("x")):
+            with mock.patch.object(rs.os.path, "getsize", side_effect=OSError("x")):
                 store2._rotate_spool_if_needed_unlocked()
             store2.clear()
             with open(f"{p}.1.gz", "wb"):
                 pass
-            with mock.patch.object(i.gzip, "open", side_effect=OSError("x")):
+            with mock.patch.object(rs.gzip, "open", side_effect=OSError("x")):
                 out = store2.get_spooled_records(limit=5)
             self.assertIsInstance(out, list)
             store2.close()
@@ -266,6 +245,8 @@ class RecordSpoolTest(unittest.TestCase):
 
             with open(p, "a", encoding="utf-8") as f:
                 f.write('{"ok":1}\n')
+                # Blank line: skipped, like the gzip branch below.
+                f.write("\n")
                 f.write('{"huge":"' + ("b" * 3000) + '"}\n')
             store.spool_read_max_line_bytes = 256
             rows = store.get_spooled_records(limit=10)
@@ -311,9 +292,9 @@ class RecordSpoolTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             spool_path = f"{d}/records.jsonl"
             inter = i.Interceptor(record_spool_path=spool_path)
-            self.assertIsNotNone(inter._record_spool_fp)
+            self.assertIsNotNone(inter._record_store.spool_fp)
             inter.stop()
-            self.assertIsNone(inter._record_spool_fp)
+            self.assertIsNone(inter._record_store.spool_fp)
 
     def test_spool_rotation_compress_and_read_back(self):
         with tempfile.TemporaryDirectory() as d:
@@ -342,17 +323,6 @@ class RecordSpoolTest(unittest.TestCase):
             self.assertTrue(rows)
             self.assertLessEqual(len(rows), 20)
             inter.stop()
-
-    def test_stop_closes_spool_without_lock(self):
-        inter = i.Interceptor.__new__(i.Interceptor)
-        inter._running = True
-        inter._server = None
-        inter._record_spool_fp = io.StringIO()
-        inter._record_spool_lock = None
-        inter.ca = mock.Mock()
-        inter.stop()
-        self.assertIsNone(inter._record_spool_fp)
-        inter.ca.cleanup.assert_called_once()
 
     def test_metrics_accounting(self):
         with tempfile.TemporaryDirectory() as d:
