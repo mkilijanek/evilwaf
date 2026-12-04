@@ -302,6 +302,55 @@ def _san_entries(cert: Optional[Mapping[str, Any]]) -> list[Tuple[str, str]]:
     return entries
 
 
+def _normalize_dns_name(value: str) -> str:
+    """Lower-case a DNS name and drop surrounding space and the root dot."""
+    return value.strip().rstrip(".").lower()
+
+
+def _san_covers_domain(san_value: str, domain: str) -> bool:
+    """Report whether a DNS SAN entry covers ``domain``.
+
+    Matching is per-label, as RFC 6125 section 6.4.3 requires:
+
+    * an exact name matches only itself;
+    * a leftmost ``*.`` wildcard matches exactly one additional label, so
+      ``*.example.com`` covers ``a.example.com`` but neither the apex
+      ``example.com`` nor the deeper ``deep.a.example.com``;
+    * a wildcard anywhere other than the leftmost label, or a partial
+      wildcard such as ``*example.com``, matches nothing.
+
+    Comparison is case-insensitive and ignores a trailing root dot.
+
+    The naive form this replaces was ``domain.endswith(san.lstrip("*."))``,
+    which has no notion of label boundaries: a certificate for
+    ``example.com`` matched the unrelated domain ``notexample.com``.
+    """
+    san = _normalize_dns_name(san_value)
+    dom = _normalize_dns_name(domain)
+    if not san or not dom:
+        return False
+
+    if "*" not in san:
+        return san == dom
+
+    # Only a leftmost "*." wildcard is valid; "*" must be the whole label.
+    if not san.startswith("*.") or "*" in san[2:]:
+        return False
+
+    base = san[2:]
+    if not base or "." not in base:
+        # Refuse "*." and single-label bases such as "*.com": far too broad.
+        return False
+
+    suffix = "." + base
+    if not dom.endswith(suffix):
+        return False
+
+    # Exactly one label may stand in for the wildcard.
+    left = dom[: -len(suffix)]
+    return bool(left) and "." not in left
+
+
 class IPEnricher:
     _IPINFO     = "https://ipinfo.io/{ip}/json"
     _INTERNETDB = "https://internetdb.shodan.io/{ip}"
@@ -346,10 +395,10 @@ class OriginVerifier:
             ) as sock:
                 cert = sock.getpeercert()
                 for san_type, san_value in _san_entries(cert):
-                    if san_type == "DNS":
-                        clean = san_value.lstrip("*.")
-                        if self.domain.endswith(clean) or self.domain == clean:
-                            return True
+                    if san_type == "DNS" and _san_covers_domain(
+                        san_value, self.domain
+                    ):
+                        return True
         except Exception:
             pass
         return False
@@ -530,7 +579,7 @@ class SSLCertificateScanner:
                     if isinstance(names, str):
                         names = names.splitlines()
                     for n in names:
-                        n = n.strip().lstrip("*.")
+                        n = n.strip().removeprefix("*.")
                         if self.domain in n:
                             subs.append(n)
         except Exception:
@@ -545,9 +594,13 @@ class SSLCertificateScanner:
                 server_hostname=self.domain,
             ) as s:
                 cert = s.getpeercert()
-                for _, san_val in _san_entries(cert):
-                    clean = san_val.lstrip("*.")
-                    if self.domain.endswith(clean) or self.domain == clean:
+                # Only DNS entries can cover a domain name. This previously
+                # compared every entry type, so an "IP Address" SAN was
+                # matched against self.domain as though it were a hostname.
+                for san_type, san_val in _san_entries(cert):
+                    if san_type == "DNS" and _san_covers_domain(
+                        san_val, self.domain
+                    ):
                         return True
         except Exception:
             pass
@@ -632,7 +685,7 @@ class SubdomainEnumerator:
                     name = (entry.get("name_value") or entry.get("subdomain")
                             or entry.get("hostname") or "")
                     if isinstance(name, str) and self.domain in name:
-                        clean  = name.strip().lstrip("*.")
+                        clean  = name.strip().removeprefix("*.")
                         prefix = clean.replace(f".{self.domain}", "").replace(self.domain, "")
                         if prefix:
                             subs.append(prefix)
