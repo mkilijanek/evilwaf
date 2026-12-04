@@ -10,12 +10,33 @@ Thanks for improving EvilWAF.
 
 ## Local Validation
 
-Run the following before pushing:
+Work inside the repository virtualenv (never `sudo pip`):
 
 ```bash
-python -m pip install -r requirements.txt
-python -m py_compile evilwaf.py core/*.py chemistry/*.py
-python evilwaf.py -h
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.lock -r requirements-dev.txt
+```
+
+Then run the same gates CI enforces:
+
+```bash
+# Tests + coverage (CI requires 100% over core/ and chemistry/)
+coverage run --source=core,chemistry -m unittest discover -s tests -v
+coverage report -m --fail-under=100
+
+# Lint, format, types
+ruff check core chemistry evilwaf.py --select F,E9
+black --check core/models.py core/pipeline.py
+mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py
+
+# Dependency audit
+pip-audit -r requirements.lock
+```
+
+If you touch `requirements.in`, regenerate the lockfile so the `lockfile` CI job stays green:
+
+```bash
+pip-compile --strip-extras --resolver=backtracking --output-file requirements.lock requirements.in
 ```
 
 If you changed runtime behavior, include a short reproducible test or command output in the PR description.

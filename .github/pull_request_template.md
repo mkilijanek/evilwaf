@@ -10,14 +10,18 @@
 
 ## Validation
 
-- [ ] Local syntax/compile checks
+- [ ] `unittest` suite passes
+- [ ] Coverage still at 100% over `core/` and `chemistry/`
+- [ ] Ruff / Black / Mypy gates pass
+- [ ] `requirements.lock` regenerated (only if `requirements.in` changed)
 - [ ] CLI smoke check
-- [ ] Additional manual checks (if applicable)
 
 Commands used:
 
 ```bash
-python -m py_compile evilwaf.py core/*.py chemistry/*.py
+coverage run --source=core,chemistry -m unittest discover -s tests -v
+coverage report -m --fail-under=100
+ruff check core chemistry evilwaf.py --select F,E9
 python evilwaf.py -h
 ```
 
