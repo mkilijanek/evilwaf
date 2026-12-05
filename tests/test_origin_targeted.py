@@ -290,3 +290,55 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SANEntriesTest(unittest.TestCase):
+    """_san_entries narrows ssl.getpeercert()'s loosely typed SAN field."""
+
+    def test_returns_dns_and_ip_pairs(self):
+        cert = {
+            "subjectAltName": (
+                ("DNS", "example.com"),
+                ("DNS", "*.example.com"),
+                ("IP Address", "203.0.113.5"),
+            )
+        }
+        self.assertEqual(
+            o._san_entries(cert),
+            [
+                ("DNS", "example.com"),
+                ("DNS", "*.example.com"),
+                ("IP Address", "203.0.113.5"),
+            ],
+        )
+
+    def test_accepts_lists_as_well_as_tuples(self):
+        self.assertEqual(
+            o._san_entries({"subjectAltName": [["DNS", "a.test"]]}),
+            [("DNS", "a.test")],
+        )
+
+    def test_missing_empty_and_absent_certificates(self):
+        self.assertEqual(o._san_entries(None), [])
+        self.assertEqual(o._san_entries({}), [])
+        self.assertEqual(o._san_entries({"subjectAltName": ()}), [])
+        self.assertEqual(o._san_entries({"subjectAltName": None}), [])
+
+    def test_bare_string_is_not_unpacked_into_characters(self):
+        # The defect mypy's str-unpack check points at: iterating a string
+        # here would yield characters rather than (type, value) pairs.
+        self.assertEqual(o._san_entries({"subjectAltName": "DNS"}), [])
+
+    def test_malformed_entries_are_skipped(self):
+        cert = {
+            "subjectAltName": (
+                ("DNS",),                  # too short
+                ("DNS", "ok.test", "x"),   # too long
+                ("DNS", 42),               # non-string value
+                (7, "ok.test"),            # non-string type
+                "DNS",                     # bare string entry
+                None,                      # not a sequence
+                ("DNS", "good.test"),      # the only valid one
+            )
+        }
+        self.assertEqual(o._san_entries(cert), [("DNS", "good.test")])
