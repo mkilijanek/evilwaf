@@ -131,6 +131,45 @@ an `evilwaf.` namespace is the prerequisite for publishing; it touches every
 import in the codebase and every test, so it is tracked separately rather
 than folded into the packaging change.
 
+## Sessions
+
+`proxy_start` returns a `session_id` and up to **4** proxies can run at once,
+which is what makes side-by-side work possible: comparing two WAF
+configurations, or testing one target through the CDN and another
+direct-to-origin, at the same time.
+
+```
+proxy_start  target=https://a.example  listen_port=0   -> session_id "s1"
+proxy_start  target=https://b.example  listen_port=0   -> session_id "s2"
+```
+
+Use `listen_port: 0` for concurrent sessions so the OS assigns each a free
+port. The default port is fixed, so a second start on the default still fails
+— as an explicit port clash, which is the accidental-double-start case worth
+catching.
+
+`proxy_list_sessions` reports every open session with its id, target, listen
+address and uptime.
+
+### When `session_id` is optional
+
+Every per-session tool — `proxy_stop`, `proxy_status`, `proxy_get_records`,
+`proxy_get_metrics`, `proxy_clear_records`, `proxy_export_ca` — takes an
+optional `session_id`:
+
+- **exactly one session open** — omit it; this is what keeps single-session
+  use and existing registrations working unchanged
+- **several open** — pass it. An omitted id is an **error**, not a guess at
+  which proxy you meant
+- **unknown id** — the error lists the open session ids
+
+`proxy_stop` also takes `all: true` to stop every session at once. Sessions
+are closed when the stdio loop ends, so a disconnecting client cannot leave
+listeners bound.
+
+A session whose listener has died is reaped, so it does not keep occupying a
+slot against the cap.
+
 ## Resources
 
 Capture artifacts are exposed as MCP resources, so a client can read them
@@ -142,6 +181,19 @@ directly instead of calling a tool and parsing its result.
 | `evilwaf://ca/certificate` | PEM for the generated MITM CA | yes |
 | `evilwaf://records/{index}` | One captured record, 0-based, oldest first | yes |
 | `evilwaf://spool/{limit}` | Up to `limit` records read back from the JSONL spool | yes |
+
+Each per-session URI also has a session-qualified form:
+
+```
+evilwaf://sessions/{session_id}/ca/certificate
+evilwaf://sessions/{session_id}/records/{index}
+evilwaf://sessions/{session_id}/spool/{limit}
+```
+
+`resources/list` lists the short form while exactly one session is open, and
+the qualified form once several are — so a **listed** URI is never ambiguous.
+Reading a short URI with several sessions open is the same error as omitting
+`session_id` on a tool.
 
 `resources/list` reports what is readable *now* — the scope always, plus the
 CA and one entry per buffered record once a session is running — rather than
