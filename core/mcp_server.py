@@ -19,7 +19,9 @@ Run with::
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 import threading
 import time
@@ -2203,7 +2205,53 @@ def _write(sink: TextIO, payload: Dict[str, Any]) -> None:
     sink.flush()
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="evilwaf-mcp",
+        description="MCP server for EvilWAF. Defaults to the stdio transport.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="stdio (default) for a client that launches this as a subprocess; "
+        "http for a networked client.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="HTTP bind address (default 127.0.0.1). A non-loopback address "
+        "also needs --allow-remote.",
+    )
+    parser.add_argument(
+        "--port", type=int, default=8765, help="HTTP bind port (default 8765)."
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("EVILWAF_MCP_TOKEN"),
+        help="Bearer token clients must present. Generated and printed to "
+        "stderr when omitted. EVILWAF_MCP_TOKEN is also read.",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        dest="allowed_origins",
+        help="Permit this Origin header value; repeatable. With none set, "
+        "only loopback origins are accepted, which is what blocks "
+        "DNS-rebinding from a browser.",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Permit a non-loopback bind. An HTTP-reachable EvilWAF is an "
+        "HTTP-reachable scanner, so this is never implied.",
+    )
+    return parser
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    args = _build_parser().parse_args(argv)
     try:
         scope = load_scope_from_env()
     except ScopeError as exc:
@@ -2214,6 +2262,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             "evilwaf-mcp: warning: no authorization scope configured. Set "
             "EVILWAF_MCP_ALLOWED_TARGETS or EVILWAF_MCP_SCOPE_FILE; until then "
             "every traffic-generating tool will refuse.\n"
+        )
+    if args.transport == "http":
+        from core.mcp_http import serve_http
+
+        return serve_http(
+            host=args.host,
+            port=args.port,
+            scope=scope,
+            token=args.token,
+            allowed_origins=tuple(args.allowed_origins),
+            allow_remote=args.allow_remote,
         )
     return serve(server=EvilWAFMCPServer(scope))
 
