@@ -10,6 +10,7 @@ from _deps import install_dependency_stubs
 install_dependency_stubs()
 
 import core.interceptor as i
+from core.record_store import RecordStore
 
 
 class InterceptorComponentTest(unittest.TestCase):
@@ -98,8 +99,8 @@ class InterceptorComponentTest(unittest.TestCase):
 
     def test_interceptor_helpers(self):
         inter = i.Interceptor.__new__(i.Interceptor)
-        inter._records = [i.ProxyRecord()]
-        inter._records_lock = i.threading.Lock()
+        inter._record_store = RecordStore(record_limit=1000)
+        inter._record_store.append(i.ProxyRecord())
         self.assertTrue(inter._is_waf_block(403))
         self.assertFalse(inter._is_waf_block(200))
         self.assertEqual(len(inter.get_records()), 1)

@@ -8,6 +8,7 @@ from _deps import install_dependency_stubs
 install_dependency_stubs()
 
 import core.interceptor as i
+from core.record_store import RecordStore
 
 
 class InterceptorTargetedTest(unittest.TestCase):
@@ -730,8 +731,7 @@ class InterceptorTargetedTest(unittest.TestCase):
         inter._port = 19991
         inter._running = False
         inter._thread = None
-        inter._records = []
-        inter._records_lock = threading.Lock()
+        inter._record_store = RecordStore(record_limit=1000)
         inter._callbacks = {"request": mock.Mock(), "response": None, "record": mock.Mock()}
         inter.intercept_https = False
         inter._create_upstream_connection = mock.Mock()
