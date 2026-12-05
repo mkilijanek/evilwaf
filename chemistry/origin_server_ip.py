@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 from urllib.request import Request, urlopen
 
 import dns.query
@@ -277,6 +277,31 @@ def _resolve_hostname(hostname: str) -> Optional[str]:
         return None
 
 
+def _san_entries(cert: Optional[Mapping[str, Any]]) -> list[Tuple[str, str]]:
+    """Return a certificate's subjectAltName entries as (type, value) pairs.
+
+    ``ssl.getpeercert()`` types its values loosely, so the raw mapping can
+    hand back a bare string for this key; unpacking that would iterate
+    characters instead of pairs. Narrow it here and skip anything that is not
+    a two-element pair of strings. ``None`` (no peer certificate) yields [].
+    """
+    if not cert:
+        return []
+    raw = cert.get("subjectAltName") or ()
+    if isinstance(raw, str):
+        return []
+    entries: list[Tuple[str, str]] = []
+    for entry in raw:
+        if (
+            isinstance(entry, (tuple, list))
+            and len(entry) == 2
+            and isinstance(entry[0], str)
+            and isinstance(entry[1], str)
+        ):
+            entries.append((entry[0], entry[1]))
+    return entries
+
+
 class IPEnricher:
     _IPINFO     = "https://ipinfo.io/{ip}/json"
     _INTERNETDB = "https://internetdb.shodan.io/{ip}"
@@ -320,7 +345,7 @@ class OriginVerifier:
                 server_hostname=self.domain,
             ) as sock:
                 cert = sock.getpeercert()
-                for san_type, san_value in cert.get("subjectAltName", []):
+                for san_type, san_value in _san_entries(cert):
                     if san_type == "DNS":
                         clean = san_value.lstrip("*.")
                         if self.domain.endswith(clean) or self.domain == clean:
@@ -520,7 +545,7 @@ class SSLCertificateScanner:
                 server_hostname=self.domain,
             ) as s:
                 cert = s.getpeercert()
-                for _, san_val in cert.get("subjectAltName", []):
+                for _, san_val in _san_entries(cert):
                     clean = san_val.lstrip("*.")
                     if self.domain.endswith(clean) or self.domain == clean:
                         return True
