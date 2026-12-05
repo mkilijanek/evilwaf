@@ -342,3 +342,140 @@ class SANEntriesTest(unittest.TestCase):
             )
         }
         self.assertEqual(o._san_entries(cert), [("DNS", "good.test")])
+
+
+class SANCoversDomainTest(unittest.TestCase):
+    """_san_covers_domain matches per DNS label, per RFC 6125 6.4.3."""
+
+    def test_exact_names(self):
+        self.assertTrue(o._san_covers_domain("example.com", "example.com"))
+        self.assertFalse(o._san_covers_domain("example.com", "sub.example.com"))
+        self.assertFalse(o._san_covers_domain("sub.example.com", "example.com"))
+
+    def test_lookalike_domains_are_rejected(self):
+        # The defect this replaces: endswith() has no notion of label
+        # boundaries, so a certificate for example.com was accepted as
+        # covering these attacker-registrable domains.
+        for domain in (
+            "notexample.com",
+            "evil-example.com",
+            "myexample.com",
+            "wwwexample.com",
+        ):
+            with self.subTest(domain=domain):
+                self.assertFalse(o._san_covers_domain("example.com", domain))
+        self.assertFalse(o._san_covers_domain("*.example.com", "xexample.com"))
+
+    def test_wildcard_covers_exactly_one_label(self):
+        self.assertTrue(o._san_covers_domain("*.example.com", "a.example.com"))
+        self.assertTrue(o._san_covers_domain("*.example.com", "www.example.com"))
+        # A wildcard covers neither the apex nor a deeper name.
+        self.assertFalse(o._san_covers_domain("*.example.com", "example.com"))
+        self.assertFalse(o._san_covers_domain("*.example.com", "deep.a.example.com"))
+
+    def test_malformed_wildcards_match_nothing(self):
+        for san, domain in (
+            ("*example.com", "aexample.com"),      # partial wildcard
+            ("*.*.example.com", "a.b.example.com"),  # more than one wildcard
+            ("foo.*.example.com", "foo.a.example.com"),  # not leftmost
+            ("*.com", "example.com"),              # public-suffix wildcard
+            ("*.", "example.com"),                 # degenerate
+            ("*", "example.com"),                  # bare wildcard
+        ):
+            with self.subTest(san=san):
+                self.assertFalse(o._san_covers_domain(san, domain))
+
+    def test_normalization(self):
+        # The old comparison was case- and trailing-dot-sensitive, so these
+        # were false negatives.
+        self.assertTrue(o._san_covers_domain("EXAMPLE.COM", "example.com"))
+        self.assertTrue(o._san_covers_domain("example.com.", "example.com"))
+        self.assertTrue(o._san_covers_domain("example.com", "EXAMPLE.COM."))
+        self.assertTrue(o._san_covers_domain("  example.com  ", "example.com"))
+        self.assertTrue(o._san_covers_domain("*.Example.COM", "A.example.com"))
+
+    def test_empty_inputs(self):
+        self.assertFalse(o._san_covers_domain("", "example.com"))
+        self.assertFalse(o._san_covers_domain("example.com", ""))
+        self.assertFalse(o._san_covers_domain("", ""))
+        self.assertFalse(o._san_covers_domain(".", "example.com"))
+
+    def test_normalize_dns_name(self):
+        self.assertEqual(o._normalize_dns_name("  Example.COM.  "), "example.com")
+        self.assertEqual(o._normalize_dns_name(""), "")
+        self.assertEqual(o._normalize_dns_name("."), "")
+
+
+class VerifyCertSANMatchingTest(unittest.TestCase):
+    """OriginVerifier.verify_cert only accepts certificates that cover the target."""
+
+    def _verify_with_san(self, domain, san_entries):
+        verifier = o.OriginVerifier(domain)
+        sock = mock.MagicMock()
+        sock.__enter__ = mock.Mock(return_value=sock)
+        sock.__exit__ = mock.Mock(return_value=False)
+        sock.getpeercert.return_value = {"subjectAltName": tuple(san_entries)}
+        ctx = mock.Mock()
+        ctx.wrap_socket.return_value = sock
+        with mock.patch.object(o, "_hardened_tls_client_context", return_value=ctx), \
+             mock.patch.object(o.socket, "create_connection", return_value=mock.Mock()):
+            return verifier.verify_cert("203.0.113.10")
+
+    def test_accepts_certificate_covering_the_domain(self):
+        self.assertTrue(
+            self._verify_with_san("example.com", [("DNS", "example.com")])
+        )
+        self.assertTrue(
+            self._verify_with_san("a.example.com", [("DNS", "*.example.com")])
+        )
+
+    def test_rejects_lookalike_certificate(self):
+        self.assertFalse(
+            self._verify_with_san("notexample.com", [("DNS", "example.com")])
+        )
+
+    def test_ignores_non_dns_san_types(self):
+        # An IP Address entry cannot cover a domain name.
+        self.assertFalse(
+            self._verify_with_san("example.com", [("IP Address", "example.com")])
+        )
+
+    def test_scans_every_entry_before_giving_up(self):
+        self.assertTrue(
+            self._verify_with_san(
+                "example.com",
+                [("DNS", "other.test"), ("IP Address", "1.2.3.4"), ("DNS", "example.com")],
+            )
+        )
+
+    def test_no_matching_entry(self):
+        self.assertFalse(
+            self._verify_with_san("example.com", [("DNS", "unrelated.test")])
+        )
+
+
+class ProbeCertSANTest(unittest.TestCase):
+    """SSLCertificateScanner._probe_cert_san uses the same label-aware matching."""
+
+    def _probe_with_san(self, domain, san_entries):
+        scanner = o.SSLCertificateScanner(domain)
+        sock = mock.MagicMock()
+        sock.__enter__ = mock.Mock(return_value=sock)
+        sock.__exit__ = mock.Mock(return_value=False)
+        sock.getpeercert.return_value = {"subjectAltName": tuple(san_entries)}
+        ctx = mock.Mock()
+        ctx.wrap_socket.return_value = sock
+        with mock.patch.object(o, "_hardened_tls_client_context", return_value=ctx), \
+             mock.patch.object(o.socket, "create_connection", return_value=mock.Mock()):
+            return scanner._probe_cert_san("203.0.113.11")
+
+    def test_accepts_covering_certificate(self):
+        self.assertTrue(self._probe_with_san("example.com", [("DNS", "example.com")]))
+
+    def test_rejects_lookalike_and_non_dns_entries(self):
+        self.assertFalse(
+            self._probe_with_san("notexample.com", [("DNS", "example.com")])
+        )
+        self.assertFalse(
+            self._probe_with_san("example.com", [("IP Address", "example.com")])
+        )
