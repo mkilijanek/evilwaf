@@ -61,12 +61,12 @@ def _hardened_tls_client_context() -> ssl.SSLContext:
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_default_certs()
-    tls_version = getattr(ssl, "TLSVersion", None)
-    if tls_version is not None:
-        ctx.minimum_version = tls_version.TLSv1_2
-    # Runtime fallback compatibility for environments without TLSVersion enum.
-    ctx.options |= getattr(ssl, "OP_NO_TLSv1", 0)
-    ctx.options |= getattr(ssl, "OP_NO_TLSv1_1", 0)
+    # minimum_version is the supported way to set a floor. The OP_NO_TLSv1*
+    # options this replaces are deprecated, and were belt-and-braces for an
+    # ssl module without TLSVersion - which has existed since 3.7, well below
+    # this project's floor. When those options stop taking effect, code
+    # relying on them loses its floor silently; an explicit minimum cannot.
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx
 
 

@@ -1,4 +1,7 @@
 import os
+import pathlib
+import ssl
+import warnings
 import tempfile
 import unittest
 from unittest import mock
@@ -152,3 +155,72 @@ class FixesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TLSFloorTest(unittest.TestCase):
+    """The TLS floor must be asserted directly, not inferred (issue #56).
+
+    Before this, the floor was set twice: once via minimum_version and once
+    via the deprecated OP_NO_TLSv1/OP_NO_TLSv1_1 options. Nothing tested it,
+    so if it had regressed the suite would have stayed green while the
+    scanners silently negotiated TLS 1.0.
+    """
+
+    def test_hardened_client_context_floor_and_verification(self):
+        ctx = origin_server_ip._hardened_tls_client_context()
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+
+    def test_interceptor_client_context_floor(self):
+        ctx = interceptor_mod.TLSContextFactory.client_context()
+        self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_interceptor_server_context_floor(self):
+        # Loading a real chain is irrelevant to the floor, so stub it out the
+        # way the existing server_context tests do.
+        with tempfile.TemporaryDirectory() as d:
+            cert_path = os.path.join(d, "cert.pem")
+            key_path = os.path.join(d, "key.pem")
+            for path in (cert_path, key_path):
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("")
+            with mock.patch.object(ssl.SSLContext, "load_cert_chain", return_value=None):
+                ctx = interceptor_mod.TLSContextFactory.server_context(cert_path, key_path)
+            self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_floor_is_at_least_tls_1_2_on_every_context(self):
+        # Compare by ordering rather than equality so raising the floor later
+        # keeps passing while lowering it fails. The ssl module permits
+        # maximum_version below minimum_version without complaint - OpenSSL
+        # only refuses at handshake time - so there is no local way to assert
+        # the floor by its effect; the attribute is the contract.
+        contexts = {
+            "hardened client": origin_server_ip._hardened_tls_client_context(),
+            "interceptor client": interceptor_mod.TLSContextFactory.client_context(),
+        }
+        for label, ctx in contexts.items():
+            with self.subTest(context=label):
+                self.assertGreaterEqual(
+                    ctx.minimum_version, ssl.TLSVersion.TLSv1_2
+                )
+
+    def test_building_contexts_emits_no_deprecation_warning(self):
+        # The OP_NO_TLS* options warned on every call, so every test run
+        # carried the warning. Turning it into an error keeps it gone.
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            origin_server_ip._hardened_tls_client_context()
+            interceptor_mod.TLSContextFactory.client_context()
+
+    def test_no_deprecated_options_remain_in_source(self):
+        for module in (origin_server_ip, interceptor_mod):
+            with self.subTest(module=module.__name__):
+                source = pathlib.Path(module.__file__).read_text()
+                # Allow the explanatory comment, not a live reference.
+                code = "\n".join(
+                    line for line in source.splitlines()
+                    if not line.lstrip().startswith("#")
+                )
+                self.assertNotIn("OP_NO_TLS", code)
+                self.assertNotIn("OP_NO_SSL", code)
