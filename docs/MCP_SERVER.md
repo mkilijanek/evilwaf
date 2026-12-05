@@ -131,6 +131,50 @@ an `evilwaf.` namespace is the prerequisite for publishing; it touches every
 import in the codebase and every test, so it is tracked separately rather
 than folded into the packaging change.
 
+## Resources
+
+Capture artifacts are exposed as MCP resources, so a client can read them
+directly instead of calling a tool and parsing its result.
+
+| URI | Content | Needs a proxy session |
+| --- | --- | --- |
+| `evilwaf://scope` | The active authorization scope, as JSON | no |
+| `evilwaf://ca/certificate` | PEM for the generated MITM CA | yes |
+| `evilwaf://records/{index}` | One captured record, 0-based, oldest first | yes |
+| `evilwaf://spool/{limit}` | Up to `limit` records read back from the JSONL spool | yes |
+
+`resources/list` reports what is readable *now* — the scope always, plus the
+CA and one entry per buffered record once a session is running — rather than
+advertising URIs that would immediately fail. The two parameterized forms are
+also published through `resources/templates/list`.
+
+`evilwaf://scope` is deliberately readable when **no** scope is configured,
+since that is exactly the condition a client needs to discover.
+
+### Scope applies to reads too
+
+A record's host is re-checked against the current scope when it is read.
+`proxy_start` already gates the target, so a buffered record is in scope by
+construction — this matters when the scope is **narrowed after capture**.
+Stale records for a host that is no longer authorized are refused rather than
+remaining readable because they were collected earlier.
+
+## Prompts
+
+The flow below is also available as MCP prompts, so a client can start from a
+known-good sequence instead of re-deriving it.
+
+| Prompt | Argument | Purpose |
+| --- | --- | --- |
+| `waf_bypass_assessment` | `target` | Fingerprint the WAF, run traffic, report pass/block verdicts |
+| `origin_discovery` | `target` | Hunt the origin, then confirm a candidate via `override_ip` |
+| `rate_limit_evasion` | `target` | Observe rate limiting and rotate when blocks appear |
+
+Every prompt opens with an `AUTHORIZATION:` line naming the active scope, so
+scope is in context before any tool runs. With no scope configured, that line
+instead tells the model to stop and ask the operator, and not to work around
+it.
+
 ## Tools
 
 | Tool | Network | Purpose |
