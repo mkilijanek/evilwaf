@@ -24,6 +24,8 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
+import urllib.request
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
@@ -52,7 +54,14 @@ class ProxySession:
     file descriptors by looping on proxy_start.
     """
 
-    __slots__ = ("session_id", "interceptor", "target", "target_host", "started_at")
+    __slots__ = (
+        "session_id",
+        "interceptor",
+        "target",
+        "target_host",
+        "started_at",
+        "rate_limiter",
+    )
 
     def __init__(
         self,
@@ -66,6 +75,7 @@ class ProxySession:
         self.target = target
         self.target_host = target_host
         self.started_at = time.time()
+        self.rate_limiter = RateLimiter()
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -79,6 +89,36 @@ class ProxySession:
 
 
 MAX_HUNTS = 4
+
+# Requests a session may originate through request_send/request_replay.
+# A model composing requests in a loop should not be able to mount a flood
+# against an in-scope host by accident.
+SEND_RATE_LIMIT = 30
+SEND_RATE_WINDOW = 60.0
+
+
+class RateLimiter:
+    """Fixed-window counter, one per proxy session."""
+
+    __slots__ = ("limit", "window", "_hits", "_lock")
+
+    def __init__(self, limit: int = SEND_RATE_LIMIT, window: float = SEND_RATE_WINDOW):
+        self.limit = limit
+        self.window = window
+        self._hits: List[float] = []
+        self._lock = threading.Lock()
+
+    def check_and_consume(self) -> Tuple[bool, float, int]:
+        """Return (allowed, retry_after_seconds, remaining)."""
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window
+            self._hits = [h for h in self._hits if h > cutoff]
+            if len(self._hits) >= self.limit:
+                retry = self._hits[0] + self.window - now
+                return False, max(0.0, round(retry, 3)), 0
+            self._hits.append(now)
+            return True, 0.0, self.limit - len(self._hits)
 
 
 class HuntRun:
@@ -188,6 +228,94 @@ def _float_arg(
     if maximum is not None and value > maximum:
         raise ToolError(f"argument {name!r} must be <= {maximum}")
     return value
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep a 301/302 visible instead of following it.
+
+    A redirect is a WAF signal worth seeing - some deployments answer a
+    blocked request with a redirect to a challenge page.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _str_map_arg(args: Dict[str, Any], name: str) -> Dict[str, str]:
+    """Coerce an optional object of string values, rejecting anything else."""
+    raw = args.get(name)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ToolError(f"{name!r} must be an object of string values")
+    out: Dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ToolError(f"{name!r} must map strings to strings")
+        out[key] = value
+    return out
+
+
+def _record_origin(request: Any, fallback: str) -> str:
+    """Rebuild the origin a captured request was sent to.
+
+    The record keeps host, port and is_https separately, so composing from
+    host alone silently retargets a replay at port 80.
+    """
+    host = getattr(request, "host", "") or ""
+    if not host:
+        return fallback
+    scheme = "https" if getattr(request, "is_https", False) else "http"
+    port = int(getattr(request, "port", 0) or 0)
+    default = 443 if scheme == "https" else 80
+    if ":" in host or port in (0, default):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+# Characters left alone when encoding a request target. '%' is safe so a
+# caller's own percent-escapes survive; send a literal percent as %25.
+_PATH_SAFE = "/%:@&=+$,;!*'()[]~-._"
+_QUERY_SAFE = _PATH_SAFE + "?"
+
+
+def _encode_request_target(path: str, query: str) -> Tuple[str, str]:
+    """Percent-encode a payload so it can ride in the request line.
+
+    Payloads routinely contain spaces, quotes and angle brackets - exactly
+    what WAF rules look for - and an unencoded space makes the request
+    unsendable rather than blocked. Encoding is idempotent for input that is
+    already escaped.
+    """
+    return (
+        urllib.parse.quote(path, safe=_PATH_SAFE),
+        urllib.parse.quote(query, safe=_QUERY_SAFE),
+    )
+
+
+def _compose_url(target: str, path: str) -> str:
+    """Build an absolute URL from a target and an optional path.
+
+    The target may already be a URL, a bare host or host:port; a path may be
+    absolute, relative or carry a query string.
+    """
+    base = target if "://" in target else f"http://{target}"
+    parsed = urllib.parse.urlsplit(base)
+    scheme = parsed.scheme or "http"
+    netloc = parsed.netloc or parsed.path
+    if not path:
+        chosen = parsed.path if parsed.netloc else "/"
+        query = parsed.query
+    elif path.startswith(("http://", "https://")):
+        raise ToolError(
+            "path must be a path, not an absolute URL; the host comes from "
+            "target so it can be scope-checked"
+        )
+    else:
+        split = urllib.parse.urlsplit(path if path.startswith("/") else "/" + path)
+        chosen, query = split.path, split.query
+    safe_path, safe_query = _encode_request_target(chosen or "/", query)
+    return urllib.parse.urlunsplit((scheme, netloc, safe_path, safe_query, ""))
 
 
 class EvilWAFMCPServer:
@@ -899,6 +1027,99 @@ class EvilWAFMCPServer:
                 read_only=False,
             ),
             tool(
+                "technique_list",
+                "Enumerate the traffic-shaping techniques this build supports, "
+                "with the per-session request rate limit. Makes no network "
+                "requests.",
+                {},
+                [],
+                self._tool_technique_list,
+            ),
+            tool(
+                "request_send",
+                "Send one request through the active proxy session and return "
+                "the resulting record, so a payload can be probed and its "
+                "pass/block verdict read back without an external HTTP client. "
+                f"Rate limited to {SEND_RATE_LIMIT} requests per "
+                f"{SEND_RATE_WINDOW:g}s per session.",
+                {
+                    "target": target_prop,
+                    "session_id": session_prop,
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method (default GET).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Path and optional query, e.g. "
+                        "/search?q=1. Must be a path, not an absolute URL: "
+                        "the host comes from target so it is scope-checked.",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "Extra request headers.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Request body, sent as UTF-8.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait (default 15).",
+                        "minimum": 1,
+                        "maximum": 120,
+                    },
+                },
+                ["target"],
+                self._tool_request_send,
+                read_only=False,
+                open_world=True,
+            ),
+            tool(
+                "request_replay",
+                "Replay a captured request, optionally overriding the method, "
+                "path, headers or body, and return both the original and the "
+                "new record so the verdicts can be compared. The replayed "
+                "host is re-checked against the current scope.",
+                {
+                    "session_id": session_prop,
+                    "record_index": {
+                        "type": "integer",
+                        "description": "0-based index into the session's "
+                        "records; -1 (default) replays the most recent.",
+                        "minimum": -1,
+                    },
+                    "method": {
+                        "type": "string",
+                        "description": "Override the method.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Override the path and query.",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "Headers merged over the captured ones.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Replacement body, sent as UTF-8.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait (default 15).",
+                        "minimum": 1,
+                        "maximum": 120,
+                    },
+                },
+                [],
+                self._tool_request_replay,
+                read_only=False,
+                open_world=True,
+            ),
+            tool(
                 "waf_detect",
                 "Fingerprint the WAF in front of a target with a single HTTP "
                 "request, matching response headers, body, cookies and status "
@@ -1283,6 +1504,223 @@ class EvilWAFMCPServer:
             "exported": dict(paths or {}),
             "hint": "Trust the CA certificate in the client under test so MITM "
             "interception of HTTPS does not fail certificate validation.",
+        }
+
+    # Transport techniques this codebase actually implements. These are the
+    # names the interceptor records in ProxyRecord.technique_applied; there is
+    # no payload-mutation engine here (see #78), so technique_list reports
+    # what exists rather than inventing names a caller could not rely on.
+    TECHNIQUES: Dict[str, str] = {
+        "tcp_fp": "Rotate TCP option fingerprints per request "
+        "(TCPOptionsManipulator). Applied automatically by the proxy.",
+        "tls_fp": "Rotate the TLS ClientHello fingerprint, paired with the TCP "
+        "profile (TLSFingerprinter). Applied automatically by the proxy.",
+        "ip_rotation": "Request a fresh Tor circuit before the next request "
+        "(TorRotator). Requires a reachable Tor control port.",
+        "h2": "Negotiate HTTP/2 upstream, so the request is framed differently "
+        "from the HTTP/1.1 path.",
+    }
+
+    def _tool_technique_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "techniques": [
+                {"name": name, "description": desc, "layer": "transport"}
+                for name, desc in self.TECHNIQUES.items()
+            ],
+            "count": len(self.TECHNIQUES),
+            "note": "These are transport-layer techniques. This build has no "
+            "payload-mutation engine (case juggling, encoding, chunking), so "
+            "no such technique names are offered. Compose payload variants in "
+            "the request_send body or path and read the verdict back.",
+            "rate_limit": {
+                "requests": SEND_RATE_LIMIT,
+                "window_seconds": SEND_RATE_WINDOW,
+                "scope": "per proxy session",
+            },
+        }
+
+    def _require_send_budget(self, session: ProxySession) -> int:
+        allowed, retry_after, remaining = session.rate_limiter.check_and_consume()
+        if not allowed:
+            raise ToolError(
+                f"rate limit: {SEND_RATE_LIMIT} requests per "
+                f"{SEND_RATE_WINDOW:g}s per session exceeded for "
+                f"{session.session_id!r}; retry in {retry_after}s"
+            )
+        return remaining
+
+    def _send_through_proxy(
+        self,
+        session: ProxySession,
+        url: str,
+        method: str,
+        headers: Dict[str, str],
+        body: Optional[bytes],
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """Issue one request through the session's proxy.
+
+        Going through the listener rather than straight out is the point: the
+        request traverses the full interception path, so it is scored and
+        recorded exactly like external traffic and the returned record shape
+        matches proxy_get_records for free.
+        """
+        import urllib.error
+        import urllib.request
+
+        proxy = session.interceptor.get_listen_address()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(
+                {"http": f"http://{proxy}", "https": f"http://{proxy}"}
+            ),
+            _NoRedirect(),
+        )
+        request = urllib.request.Request(url, data=body, method=method)
+        for key, value in headers.items():
+            request.add_header(key, value)
+
+        started = time.monotonic()
+        status: Optional[int] = None
+        error: Optional[str] = None
+        length = 0
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                status = int(response.status)
+                length = len(response.read())
+        except urllib.error.HTTPError as exc:
+            # A 403 from a WAF is the signal under test, not a failure.
+            status = int(exc.code)
+            try:
+                length = len(exc.read())
+            except Exception:
+                length = 0
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        return {
+            "status_code": status,
+            "response_bytes": length,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "transport_error": error,
+        }
+
+    RECORD_SETTLE_SECONDS = 1.5
+
+    def _record_after_send(
+        self, session: ProxySession, before: int, timeout: float
+    ) -> Optional[Dict[str, Any]]:
+        """Wait briefly for the record the proxy appends on its own thread.
+
+        The append happens milliseconds after the response, so the ceiling is
+        short: a long wait would only stall a caller whose request produced no
+        record at all.
+        """
+        deadline = time.monotonic() + min(timeout, self.RECORD_SETTLE_SECONDS)
+        while time.monotonic() < deadline:
+            records = session.interceptor.get_records()
+            if len(records) > before:
+                return self._summarize_record(records[-1])
+            time.sleep(0.02)
+        return None
+
+    def _tool_request_send(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        session = self._resolve_session(args)
+        remaining = self._require_send_budget(session)
+
+        method = (
+            _str_arg(args, "method", required=False, default="GET") or "GET"
+        ).upper()
+        path = _str_arg(args, "path", required=False, default="") or ""
+        headers = _str_map_arg(args, "headers")
+        raw_body = _str_arg(args, "body", required=False)
+        timeout = _float_arg(args, "timeout", 15.0, minimum=1.0, maximum=120.0)
+
+        url = _compose_url(target, path)
+        body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
+        before = len(session.interceptor.get_records())
+        outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
+        record = (
+            None
+            if outcome["transport_error"]
+            else self._record_after_send(session, before, timeout)
+        )
+
+        return {
+            "sent": outcome["transport_error"] is None,
+            "session_id": session.session_id,
+            "target_host": host,
+            "url": url,
+            "method": method,
+            "requests_remaining_in_window": remaining,
+            "record": record,
+            **outcome,
+        }
+
+    def _tool_request_replay(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._resolve_session(args)
+        index = _int_arg(args, "record_index", -1, minimum=-1)
+        records = session.interceptor.get_records()
+        if not records:
+            raise ToolError(
+                f"session {session.session_id!r} has captured no records to replay"
+            )
+        if index == -1:
+            index = len(records) - 1
+        if index >= len(records):
+            raise ToolError(
+                f"no record at index {index}; {len(records)} record(s) captured"
+            )
+
+        original = records[index]
+        request = getattr(original, "request", None)
+        record_host = getattr(request, "host", "") or ""
+        # The record was in scope when captured, not necessarily now: a scope
+        # narrowed after capture must not leave old requests replayable.
+        if record_host:
+            self._require_scope(record_host)
+
+        remaining = self._require_send_budget(session)
+
+        method = (
+            _str_arg(args, "method", required=False, default="")
+            or getattr(request, "method", "GET")
+            or "GET"
+        ).upper()
+        path = _str_arg(
+            args, "path", required=False, default=getattr(request, "path", "/") or "/"
+        )
+        headers = dict(getattr(request, "headers", {}) or {})
+        headers.update(_str_map_arg(args, "headers"))
+        # Hop-by-hop and length headers are recomputed by the client; copying
+        # them from a captured request produces malformed traffic.
+        for drop in ("content-length", "transfer-encoding", "connection", "host"):
+            for key in [k for k in headers if k.lower() == drop]:
+                headers.pop(key, None)
+
+        raw_body = _str_arg(args, "body", required=False)
+        timeout = _float_arg(args, "timeout", 15.0, minimum=1.0, maximum=120.0)
+        url = _compose_url(_record_origin(request, session.target), path)
+        body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
+
+        before = len(records)
+        outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
+        replayed = (
+            None
+            if outcome["transport_error"]
+            else self._record_after_send(session, before, timeout)
+        )
+
+        return {
+            "replayed": outcome["transport_error"] is None,
+            "session_id": session.session_id,
+            "source_record_index": index,
+            "url": url,
+            "method": method,
+            "requests_remaining_in_window": remaining,
+            "original": self._summarize_record(original),
+            "record": replayed,
+            **outcome,
         }
 
     def _tool_waf_detect(self, args: Dict[str, Any]) -> Dict[str, Any]:
