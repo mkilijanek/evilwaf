@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import os
+import socket
 import sys
 import tempfile
 import types
@@ -1822,3 +1823,589 @@ class HuntRetentionTest(unittest.TestCase):
             self.assertEqual(listed["max_concurrent_hunts"], ms.MAX_HUNTS)
         finally:
             gate.set()
+
+
+class UrlCompositionTest(unittest.TestCase):
+    def test_forms(self):
+        for target, path, want in [
+            ("target.test", "", "http://target.test/"),
+            ("target.test", "/admin", "http://target.test/admin"),
+            ("https://target.test", "/a?b=1", "https://target.test/a?b=1"),
+            ("https://target.test/app?x=1", "", "https://target.test/app?x=1"),
+            ("target.test:8443", "admin", "http://target.test:8443/admin"),
+        ]:
+            with self.subTest(target=target, path=path):
+                self.assertEqual(ms._compose_url(target, path), want)
+
+    def test_an_absolute_path_is_refused(self):
+        # Allowing one would let a caller reach a host the scope never saw.
+        with self.assertRaises(ms.ToolError) as ctx:
+            ms._compose_url("target.test", "http://evil.test/x")
+        self.assertIn("not an absolute URL", str(ctx.exception))
+
+
+class StrMapArgTest(unittest.TestCase):
+    def test_accepts_absent_and_string_maps(self):
+        self.assertEqual(ms._str_map_arg({}, "headers"), {})
+        self.assertEqual(ms._str_map_arg({"headers": None}, "headers"), {})
+        self.assertEqual(
+            ms._str_map_arg({"headers": {"X-A": "1"}}, "headers"), {"X-A": "1"}
+        )
+
+    def test_rejects_non_objects_and_non_string_values(self):
+        for bad in ([("a", "b")], "x", 5):
+            with self.subTest(value=bad):
+                with self.assertRaises(ms.ToolError):
+                    ms._str_map_arg({"headers": bad}, "headers")
+        with self.assertRaises(ms.ToolError):
+            ms._str_map_arg({"headers": {"X-A": 1}}, "headers")
+
+
+class RateLimiterTest(unittest.TestCase):
+    def test_allows_up_to_the_limit_then_refuses(self):
+        rl = ms.RateLimiter(limit=3, window=60.0)
+        remaining = [rl.check_and_consume() for _ in range(3)]
+        self.assertTrue(all(r[0] for r in remaining))
+        self.assertEqual([r[2] for r in remaining], [2, 1, 0])
+        allowed, retry_after, left = rl.check_and_consume()
+        self.assertFalse(allowed)
+        self.assertEqual(left, 0)
+        self.assertGreater(retry_after, 0)
+
+    def test_the_window_slides(self):
+        rl = ms.RateLimiter(limit=2, window=0.05)
+        rl.check_and_consume()
+        rl.check_and_consume()
+        self.assertFalse(rl.check_and_consume()[0])
+        time.sleep(0.06)
+        self.assertTrue(rl.check_and_consume()[0])
+
+
+class TechniqueListTest(unittest.TestCase):
+    def test_lists_only_techniques_this_build_implements(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(server, "technique_list")
+        self.assertFalse(is_error)
+        names = [t["name"] for t in payload["techniques"]]
+        self.assertEqual(sorted(names), ["h2", "ip_rotation", "tcp_fp", "tls_fp"])
+        # Every name must be one the interceptor really records, so a caller
+        # can rely on it; no payload-mutation names are invented.
+        self.assertTrue(all(t["layer"] == "transport" for t in payload["techniques"]))
+        self.assertIn("no payload-mutation engine", payload["note"])
+        self.assertEqual(payload["rate_limit"]["requests"], ms.SEND_RATE_LIMIT)
+
+    def test_makes_no_network_requests_and_needs_no_session(self):
+        server, created = make_server()
+        call_tool(server, "technique_list")
+        self.assertEqual(created, [])
+
+
+class RequestSendTest(unittest.TestCase):
+    """request_send / request_replay (issue #49)."""
+
+    def _ready(self, status=200, blocked=False):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        interceptor = created[0]
+        sent = {}
+
+        def fake_send(session, url, method, headers, body, timeout):
+            sent.update(
+                url=url,
+                method=method,
+                headers=dict(headers),
+                body=body,
+                timeout=timeout,
+                proxy=session.interceptor.get_listen_address(),
+            )
+            interceptor.add_record(host=IN_SCOPE, status=status, blocked=blocked)
+            return {
+                "status_code": status,
+                "response_bytes": 7,
+                "elapsed_seconds": 0.01,
+                "transport_error": None,
+            }
+
+        server._send_through_proxy = fake_send
+        return server, interceptor, sent
+
+    def test_sends_through_the_session_proxy_and_returns_the_record(self):
+        server, interceptor, sent = self._ready(status=403, blocked=True)
+        is_error, payload = call_tool(
+            server,
+            "request_send",
+            {
+                "target": IN_SCOPE,
+                "method": "post",
+                "path": "search?q=1",
+                "headers": {"X-Probe": "a"},
+                "body": "id=1 OR 1=1",
+            },
+        )
+        self.assertFalse(is_error)
+        self.assertTrue(payload["sent"])
+        self.assertEqual(payload["method"], "POST")
+        self.assertEqual(payload["url"], f"http://{IN_SCOPE}/search?q=1")
+        # Traffic goes through the listener, which is what makes it scored.
+        self.assertEqual(sent["proxy"], interceptor.get_listen_address())
+        self.assertEqual(sent["headers"]["X-Probe"], "a")
+        self.assertEqual(sent["body"], b"id=1 OR 1=1")
+        # Same shape as proxy_get_records, per the issue.
+        _, listed = call_tool(server, "proxy_get_records")
+        self.assertEqual(set(payload["record"]), set(listed["records"][-1]))
+        self.assertTrue(payload["record"]["blocked"])
+
+    def test_out_of_scope_target_is_refused_before_sending(self):
+        server, _interceptor, sent = self._ready()
+        is_error, payload = call_tool(server, "request_send", {"target": OUT_OF_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("authorization scope refused", payload["error"])
+        self.assertEqual(sent, {})
+
+    def test_requires_a_session(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(server, "request_send", {"target": IN_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("no proxy session", payload["error"])
+
+    def test_rate_limit_is_enforced_per_session(self):
+        server, _interceptor, _sent = self._ready()
+        for _ in range(ms.SEND_RATE_LIMIT):
+            is_error, _ = call_tool(server, "request_send", {"target": IN_SCOPE})
+            self.assertFalse(is_error)
+        is_error, payload = call_tool(server, "request_send", {"target": IN_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("rate limit", payload["error"])
+        self.assertIn("retry in", payload["error"])
+
+    def test_the_budget_is_per_session_not_global(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+
+        def fake_send(session, url, method, headers, body, timeout):
+            # Append a record so the settle wait returns at once; this test is
+            # about the budget, not about record arrival.
+            session.interceptor.add_record(host=IN_SCOPE)
+            return {
+                "status_code": 200,
+                "response_bytes": 0,
+                "elapsed_seconds": 0.0,
+                "transport_error": None,
+            }
+
+        server._send_through_proxy = fake_send
+        for _ in range(ms.SEND_RATE_LIMIT):
+            call_tool(server, "request_send", {"target": IN_SCOPE, "session_id": "s1"})
+        is_error, _ = call_tool(
+            server, "request_send", {"target": IN_SCOPE, "session_id": "s1"}
+        )
+        self.assertTrue(is_error)
+        # s2 has its own budget.
+        is_error, _ = call_tool(
+            server, "request_send", {"target": IN_SCOPE, "session_id": "s2"}
+        )
+        self.assertFalse(is_error)
+
+    def test_a_transport_error_is_reported_not_raised(self):
+        server, _ = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        server._send_through_proxy = lambda *a, **k: {
+            "status_code": None,
+            "response_bytes": 0,
+            "elapsed_seconds": 0.0,
+            "transport_error": "OSError: refused",
+        }
+        is_error, payload = call_tool(server, "request_send", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertFalse(payload["sent"])
+        self.assertIn("refused", payload["transport_error"])
+        self.assertIsNone(payload["record"])
+
+
+class RequestReplayTest(unittest.TestCase):
+    def _ready(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        interceptor = created[0]
+        sent = {}
+
+        def fake_send(session, url, method, headers, body, timeout):
+            sent.update(url=url, method=method, headers=dict(headers), body=body)
+            interceptor.add_record(host=IN_SCOPE, status=200)
+            return {
+                "status_code": 200,
+                "response_bytes": 2,
+                "elapsed_seconds": 0.01,
+                "transport_error": None,
+            }
+
+        server._send_through_proxy = fake_send
+        return server, interceptor, sent
+
+    def test_replays_the_latest_record_by_default(self):
+        server, interceptor, sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE, status=403, blocked=True)
+        is_error, payload = call_tool(server, "request_replay")
+        self.assertFalse(is_error)
+        self.assertTrue(payload["replayed"])
+        self.assertEqual(payload["source_record_index"], 0)
+        self.assertTrue(payload["original"]["blocked"])
+        self.assertIsNotNone(payload["record"])
+        self.assertEqual(sent["method"], "GET")
+
+    def test_overrides_are_applied(self):
+        server, interceptor, sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE)
+        call_tool(
+            server,
+            "request_replay",
+            {
+                "method": "put",
+                "path": "/other?z=9",
+                "headers": {"X-Mut": "1"},
+                "body": "payload",
+            },
+        )
+        self.assertEqual(sent["method"], "PUT")
+        self.assertEqual(sent["url"], f"http://{IN_SCOPE}/other?z=9")
+        self.assertEqual(sent["headers"]["X-Mut"], "1")
+        self.assertEqual(sent["body"], b"payload")
+
+    def test_hop_by_hop_headers_are_not_copied(self):
+        server, interceptor, sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE)
+        interceptor.get_records()[0].request.headers = {
+            "Content-Length": "99",
+            "Transfer-Encoding": "chunked",
+            "Connection": "keep-alive",
+            "Host": "stale.test",
+            "X-Keep": "yes",
+        }
+        call_tool(server, "request_replay")
+        # Copying these produces malformed traffic; the client recomputes them.
+        self.assertEqual(sent["headers"], {"X-Keep": "yes"})
+
+    def test_replay_rechecks_scope_against_the_recorded_host(self):
+        server, interceptor, sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE)
+        # Narrowing the scope after capture must not leave the record
+        # replayable - this is the acceptance criterion from #49.
+        server._scope = TargetScope(["other.test"])
+        is_error, payload = call_tool(server, "request_replay")
+        self.assertTrue(is_error)
+        self.assertIn("authorization scope refused", payload["error"])
+        self.assertEqual(sent, {})
+
+    def test_a_record_without_a_host_is_replayed_against_the_session_target(self):
+        server, interceptor, sent = self._ready()
+        interceptor.add_record(host="")
+        is_error, _ = call_tool(server, "request_replay")
+        self.assertFalse(is_error)
+        self.assertIn(IN_SCOPE, sent["url"])
+
+    def test_no_records_to_replay(self):
+        server, _interceptor, _sent = self._ready()
+        is_error, payload = call_tool(server, "request_replay")
+        self.assertTrue(is_error)
+        self.assertIn("captured no records", payload["error"])
+
+    def test_index_out_of_range(self):
+        server, interceptor, _sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE)
+        is_error, payload = call_tool(server, "request_replay", {"record_index": 9})
+        self.assertTrue(is_error)
+        self.assertIn("no record at index 9", payload["error"])
+
+    def test_replay_consumes_the_rate_limit(self):
+        server, interceptor, _sent = self._ready()
+        interceptor.add_record(host=IN_SCOPE)
+        first = call_tool(server, "request_replay")[1]
+        second = call_tool(server, "request_replay")[1]
+        self.assertEqual(
+            second["requests_remaining_in_window"],
+            first["requests_remaining_in_window"] - 1,
+        )
+
+
+class RequestSendIntegrationTest(unittest.TestCase):
+    """request_send over a real proxy against a real origin (issue #49).
+
+    The stubbed tests above pin the tool's contract; this one exercises the
+    actual HTTP path, so the proxying, the WAF verdict and the record all come
+    from the real code rather than a fake.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def _reply(self):
+                if self.path.startswith("/blocked"):
+                    body, code = b"Request blocked by WAF", 403
+                elif self.path.startswith("/redirect"):
+                    self.send_response(302)
+                    self.send_header("Location", "/challenge")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                else:
+                    body, code = b"hello", 200
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST = _reply
+
+            def log_message(self, *a):
+                pass
+
+        cls.origin = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        cls.origin_port = cls.origin.server_address[1]
+        cls.thread = threading.Thread(target=cls.origin.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.origin.shutdown()
+        cls.origin.server_close()
+
+    def _server(self):
+        from core.interceptor import Interceptor
+
+        server = ms.EvilWAFMCPServer(
+            scope=TargetScope(["127.0.0.1"]), interceptor_factory=Interceptor
+        )
+        _, started = call_tool(
+            server,
+            "proxy_start",
+            {
+                "target": f"http://127.0.0.1:{self.origin_port}/",
+                "listen_port": 0,
+                "intercept_https": False,
+            },
+        )
+        self.assertTrue(started.get("started"), started)
+        self.addCleanup(call_tool, server, "proxy_stop", {"all": True})
+        return server
+
+    def test_a_passing_request_is_recorded_as_passed(self):
+        server = self._server()
+        is_error, payload = call_tool(
+            server,
+            "request_send",
+            {"target": f"127.0.0.1:{self.origin_port}", "path": "/ok"},
+        )
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["sent"])
+        self.assertEqual(payload["status_code"], 200)
+        self.assertEqual(payload["response_bytes"], 5)
+        self.assertIsNotNone(payload["record"])
+        self.assertTrue(payload["record"]["passed"])
+        self.assertFalse(payload["record"]["blocked"])
+
+    def test_a_403_is_a_verdict_not_a_transport_failure(self):
+        server = self._server()
+        _, payload = call_tool(
+            server,
+            "request_send",
+            {
+                "target": f"127.0.0.1:{self.origin_port}",
+                "path": "/blocked",
+                "method": "POST",
+                "body": "id=1 OR 1=1",
+                "headers": {"X-Probe": "sqli"},
+            },
+        )
+        # The whole point of the harness: a WAF block is the signal, so it
+        # must arrive as a scored record rather than an error.
+        self.assertTrue(payload["sent"])
+        self.assertEqual(payload["status_code"], 403)
+        self.assertIsNone(payload["transport_error"])
+        self.assertTrue(payload["record"]["blocked"])
+
+    def test_a_redirect_is_surfaced_not_followed(self):
+        server = self._server()
+        _, payload = call_tool(
+            server,
+            "request_send",
+            {"target": f"127.0.0.1:{self.origin_port}", "path": "/redirect"},
+        )
+        self.assertEqual(payload["status_code"], 302)
+
+    def test_replay_of_a_real_record_reaches_the_origin_again(self):
+        server = self._server()
+        call_tool(
+            server,
+            "request_send",
+            {"target": f"127.0.0.1:{self.origin_port}", "path": "/blocked"},
+        )
+        is_error, payload = call_tool(server, "request_replay", {"path": "/ok"})
+        self.assertFalse(is_error, payload)
+        self.assertTrue(payload["replayed"])
+        self.assertTrue(payload["original"]["blocked"])
+        self.assertEqual(payload["status_code"], 200)
+        self.assertTrue(payload["record"]["passed"])
+
+    def test_an_unreachable_origin_reports_a_transport_error(self):
+        from core.interceptor import Interceptor
+
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            dead_port = probe.getsockname()[1]
+
+        server = ms.EvilWAFMCPServer(
+            scope=TargetScope(["127.0.0.1"]), interceptor_factory=Interceptor
+        )
+        call_tool(
+            server,
+            "proxy_start",
+            {
+                "target": f"http://127.0.0.1:{dead_port}/",
+                "listen_port": 0,
+                "intercept_https": False,
+            },
+        )
+        self.addCleanup(call_tool, server, "proxy_stop", {"all": True})
+        is_error, payload = call_tool(
+            server,
+            "request_send",
+            {"target": f"127.0.0.1:{dead_port}", "timeout": 3},
+        )
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status_code"], 502)
+
+    def test_record_settle_timeout_returns_none(self):
+        server = self._server()
+        # Force the wait to expire so the no-record branch is exercised.
+        server.RECORD_SETTLE_SECONDS = 0.0
+        _, payload = call_tool(
+            server,
+            "request_send",
+            {"target": f"127.0.0.1:{self.origin_port}", "path": "/ok"},
+        )
+        self.assertEqual(payload["status_code"], 200)
+        self.assertIsNone(payload["record"])
+
+
+class SendTransportEdgeTest(unittest.TestCase):
+    """The failure paths inside _send_through_proxy (issue #49)."""
+
+    def _session(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        return server, created[0], server._resolve_session({})
+
+    def test_an_unreachable_proxy_is_reported_as_a_transport_error(self):
+        server, interceptor, session = self._session()
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            dead = probe.getsockname()[1]
+        # The proxy listener itself is gone, so urllib cannot even connect.
+        interceptor.get_listen_address = lambda: f"127.0.0.1:{dead}"
+        is_error, payload = call_tool(
+            server, "request_send", {"target": IN_SCOPE, "timeout": 3}
+        )
+        self.assertFalse(is_error)
+        self.assertFalse(payload["sent"])
+        self.assertIsNotNone(payload["transport_error"])
+        self.assertIsNone(payload["record"])
+
+    def test_an_http_error_whose_body_cannot_be_read_still_yields_its_status(self):
+        import urllib.error
+
+        _server, _interceptor, session = self._session()
+        server = _server
+
+        class Unreadable(urllib.error.HTTPError):
+            def read(self, *a, **k):
+                raise OSError("stream already closed")
+
+        def boom(*_a, **_k):
+            raise Unreadable("http://x", 403, "Forbidden", {}, None)
+
+        with mock.patch("urllib.request.OpenerDirector.open", boom):
+            outcome = server._send_through_proxy(
+                session, f"http://{IN_SCOPE}/", "GET", {}, None, 5.0
+            )
+        # The status is the verdict; an unreadable body must not lose it.
+        self.assertEqual(outcome["status_code"], 403)
+        self.assertEqual(outcome["response_bytes"], 0)
+        self.assertIsNone(outcome["transport_error"])
+
+    def test_the_settle_loop_waits_for_a_late_record(self):
+        server, interceptor, session = self._session()
+        interceptor.add_record(host=IN_SCOPE)
+        real = interceptor.get_records
+        calls = {"n": 0}
+
+        def late():
+            calls["n"] += 1
+            # Report the record as absent once, so the loop sleeps and retries.
+            return [] if calls["n"] == 1 else real()
+
+        interceptor.get_records = late
+        summary = server._record_after_send(session, 0, 5.0)
+        self.assertIsNotNone(summary)
+        self.assertGreaterEqual(calls["n"], 2)
+
+
+class RequestTargetEncodingTest(unittest.TestCase):
+    """Payloads must survive the request line (issue #49)."""
+
+    def test_payload_characters_are_encoded(self):
+        for path, want in [
+            ("/search?q=' OR '1'='1", "http://t.test/search?q='%20OR%20'1'='1"),
+            (
+                "/x?q=<script>alert(1)</script>",
+                "http://t.test/x?q=%3Cscript%3Ealert(1)%3C/script%3E",
+            ),
+            ("/a b/c", "http://t.test/a%20b/c"),
+        ]:
+            with self.subTest(path=path):
+                self.assertEqual(ms._compose_url("t.test", path), want)
+
+    def test_traversal_payloads_are_sent_verbatim(self):
+        # Normalising this away would silently defeat the test being run.
+        self.assertEqual(
+            ms._compose_url("t.test", "/../../etc/passwd"),
+            "http://t.test/../../etc/passwd",
+        )
+
+    def test_existing_escapes_are_preserved_and_encoding_is_idempotent(self):
+        self.assertEqual(
+            ms._compose_url("t.test", "/p?q=%20already"),
+            "http://t.test/p?q=%20already",
+        )
+        once = ms._compose_url("t.test", "/q?x=' a")
+        twice = ms._compose_url("t.test", once.split("t.test", 1)[1])
+        self.assertEqual(once, twice)
+
+    def test_ordinary_query_syntax_is_untouched(self):
+        self.assertEqual(
+            ms._compose_url("t.test", "/s?a=1&b=2"), "http://t.test/s?a=1&b=2"
+        )
+
+
+class RequestSendPayloadIntegrationTest(RequestSendIntegrationTest):
+    """A payload with spaces and quotes must reach the origin (issue #49)."""
+
+    def test_a_sqli_payload_with_spaces_is_sent_and_scored(self):
+        server = self._server()
+        is_error, payload = call_tool(
+            server,
+            "request_send",
+            {
+                "target": f"127.0.0.1:{self.origin_port}",
+                "path": "/blocked?q=' OR '1'='1",
+            },
+        )
+        self.assertFalse(is_error, payload)
+        # Before the encoding fix this was a transport error, not a verdict.
+        self.assertIsNone(payload["transport_error"])
+        self.assertEqual(payload["status_code"], 403)
+        self.assertTrue(payload["record"]["blocked"])
