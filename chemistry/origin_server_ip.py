@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 from urllib.request import Request, urlopen
 
 import dns.query
@@ -1175,6 +1175,7 @@ class OriginServerIPHunter:
         manual_ip: Optional[str] = None,
         scanner_concurrency: int = 4,
         scanner_timeout: float = 90.0,
+        progress_callback: Optional[Callable[[dict], None]] = None,
     ):
         self.domain            = domain.lower().strip()
         self._verify           = verify
@@ -1183,6 +1184,11 @@ class OriginServerIPHunter:
         self._manual_ip        = manual_ip
         self._scanner_concurrency = max(1, scanner_concurrency)
         self._scanner_timeout = max(5.0, scanner_timeout)
+        # Called as each scanner settles. A hunt runs ten scanners with a 90s
+        # default timeout each, so a caller with no progress signal cannot
+        # tell a slow run from a hung one.
+        self._progress_callback = progress_callback
+        self._scanners_done     = 0
         self._report           = ReconReport(target=self.domain)
         self._verifier         = OriginVerifier(self.domain)
         self._enricher         = IPEnricher()
@@ -1200,6 +1206,33 @@ class OriginServerIPHunter:
             ASNRangeScanner(self.domain),
             CensysScanner(self.domain),
         ]
+
+    @property
+    def scanners_total(self) -> int:
+        return len(self._scanners)
+
+    @property
+    def scanners_done(self) -> int:
+        return self._scanners_done
+
+    @property
+    def live_report(self) -> "ReconReport":
+        """The report as it stands, readable while scanners are still running.
+
+        Candidates are correlated into it as each scanner settles, so a
+        partial read is meaningful rather than empty.
+        """
+        return self._report
+
+    def _note_progress(self, payload: dict) -> None:
+        if self._progress_callback is None:
+            return
+        try:
+            self._progress_callback(payload)
+        except Exception:
+            # A broken or disconnected progress consumer must not abort a
+            # hunt that is otherwise working.
+            pass
 
     async def hunt(self) -> ReconReport:
         start = time.monotonic()
@@ -1235,16 +1268,35 @@ class OriginServerIPHunter:
 
         sem = asyncio.Semaphore(self._scanner_concurrency)
 
+        total = len(self._scanners)
+
         async def run_scanner(scanner):
+            name = type(scanner).__name__
+            outcome, found = "ok", 0
             try:
                 async with sem:
                     results = await asyncio.wait_for(
                         scanner.scan(),
                         timeout=self._scanner_timeout,
                     )
+                found = len(results or [])
                 await self._correlator.feed(results, self._report)
-            except (asyncio.TimeoutError, Exception):
-                pass
+            except asyncio.TimeoutError:
+                outcome = "timeout"
+            except Exception:
+                outcome = "error"
+            # Progress is reported for every outcome, not just success: a
+            # scanner that timed out is exactly what a caller wants to see.
+            self._scanners_done += 1
+            self._note_progress(
+                {
+                    "scanner": name,
+                    "outcome": outcome,
+                    "results": found,
+                    "completed": self._scanners_done,
+                    "total": total,
+                }
+            )
 
         await asyncio.gather(*[run_scanner(s) for s in self._scanners])
 
