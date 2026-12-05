@@ -13,7 +13,8 @@ class OriginHelpersTest(unittest.TestCase):
     def test_recon_report_add_and_sort(self):
         report = o.ReconReport(target="example.com")
         a = o.OriginResult(ip="1.1.1.1", source="dns:a", confidence=0.6)
-        b = o.OriginResult(ip="1.1.1.1", source="ssl:b", confidence=0.8, verified=True)
+        b = o.OriginResult(ip="1.1.1.1", source="ssl:b", confidence=0.8,
+                           verification=o.VerificationGrade.CONFIRMED)
         report.add(a)
         report.add(b)
         self.assertEqual(report.best_candidate.ip, "1.1.1.1")
