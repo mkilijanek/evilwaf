@@ -625,10 +625,8 @@ class H2SessionHandler:
         callbacks: Dict,
         magic: "Magic",
         advisor: "ResponseAdvisor",
-        records_list: List,
-        records_lock: threading.Lock,
         is_waf_block: Callable,
-        record_sink: Optional[Callable[[ProxyRecord], None]] = None,
+        record_sink: Callable[[ProxyRecord], None],
     ):
         self.client_tls = client_tls
         self.server_tls = server_tls
@@ -638,8 +636,9 @@ class H2SessionHandler:
         self.callbacks = callbacks
         self.magic = magic
         self.advisor = advisor
-        self.records_list = records_list
-        self.records_lock = records_lock
+        # Records must go through the sink: it is RecordStore.append, which
+        # also does metrics accounting and spool eviction. Appending straight
+        # to the buffer skips both, silently.
         self.record_sink = record_sink
         self.is_waf_block = is_waf_block
 
@@ -807,11 +806,7 @@ class H2SessionHandler:
                                 decryption_successful=True,
                             )
                             records.append(record)
-                            if self.record_sink:
-                                self.record_sink(record)
-                            else:
-                                with self.records_lock:
-                                    self.records_list.append(record)
+                            self.record_sink(record)
                             if self.callbacks.get("record"):
                                 self.callbacks["record"](record)
                         try:
@@ -936,11 +931,7 @@ class H2SessionHandler:
                 decryption_successful=True,
             )
             records.append(record)
-            if self.record_sink:
-                self.record_sink(record)
-            else:
-                with self.records_lock:
-                    self.records_list.append(record)
+            self.record_sink(record)
             if self.callbacks.get("record"):
                 self.callbacks["record"](record)
 
@@ -1018,10 +1009,6 @@ class Interceptor:
             spool_path=record_spool_path,
             spool_max_bytes=record_spool_max_bytes,
         )
-        # H2SessionHandler writes into the record buffer directly, so it needs
-        # the deque and its lock. Everything else goes through _record_store.
-        self._records = self._record_store.buffer
-        self._records_lock = self._record_store.buffer_lock
 
         self._proxy_rotator = ProxyRotator(proxy_urls=upstream_proxies) if upstream_proxies else None
 
@@ -1287,8 +1274,6 @@ class Interceptor:
                             callbacks=interceptor_ref._callbacks,
                             magic=interceptor_ref._magic,
                             advisor=interceptor_ref._advisor,
-                            records_list=interceptor_ref._records,
-                            records_lock=interceptor_ref._records_lock,
                             is_waf_block=interceptor_ref._is_waf_block,
                             record_sink=interceptor_ref._append_record,
                         )

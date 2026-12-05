@@ -182,9 +182,8 @@ class InterceptorLowLevelTest(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=i.threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
 
         with mock.patch.object(i, "H2_AVAILABLE", False):
