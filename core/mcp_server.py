@@ -130,6 +130,11 @@ class EvilWAFMCPServer:
             "ping": lambda params: {},
             "tools/list": self._handle_tools_list,
             "tools/call": self._handle_tools_call,
+            "resources/list": self._handle_resources_list,
+            "resources/templates/list": self._handle_resource_templates_list,
+            "resources/read": self._handle_resources_read,
+            "prompts/list": self._handle_prompts_list,
+            "prompts/get": self._handle_prompts_get,
         }
         self._tools: Dict[str, Tuple[Dict[str, Any], Callable[[Dict[str, Any]], Any]]]
         self._tools = self._build_tools()
@@ -197,7 +202,11 @@ class EvilWAFMCPServer:
         )
         return {
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"listChanged": False, "subscribe": False},
+                "prompts": {"listChanged": False},
+            },
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
                 "EvilWAF MCP server for authorized WAF testing. Every tool that "
@@ -236,6 +245,300 @@ class EvilWAFMCPServer:
                 is_error=True,
             )
         return _tool_result(payload)
+
+    # ------------------------------------------------------------ resources
+
+    SCOPE_URI = "evilwaf://scope"
+    CA_URI = "evilwaf://ca/certificate"
+    RECORD_URI_PREFIX = "evilwaf://records/"
+    SPOOL_URI_PREFIX = "evilwaf://spool/"
+
+    def _handle_resources_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Concrete resources readable right now.
+
+        The scope is always present; everything else depends on a live proxy
+        session, so the list reflects what a read would actually return
+        rather than advertising URIs that would immediately fail.
+        """
+        resources: List[Dict[str, Any]] = [
+            {
+                "uri": self.SCOPE_URI,
+                "name": "Authorization scope",
+                "description": (
+                    "The hosts this server is permitted to generate traffic "
+                    "against. Read this before planning any work."
+                ),
+                "mimeType": "application/json",
+            }
+        ]
+        interceptor = self._interceptor
+        if interceptor is not None:
+            resources.append(
+                {
+                    "uri": self.CA_URI,
+                    "name": "MITM CA certificate",
+                    "description": (
+                        "PEM for the generated CA. Trust it in the client "
+                        "under test so HTTPS interception does not fail "
+                        "certificate validation."
+                    ),
+                    "mimeType": "application/x-pem-file",
+                }
+            )
+            for index in range(len(interceptor.get_records())):
+                resources.append(
+                    {
+                        "uri": f"{self.RECORD_URI_PREFIX}{index}",
+                        "name": f"Captured record {index}",
+                        "description": (
+                            "One request/response pair with its pass or block "
+                            "verdict."
+                        ),
+                        "mimeType": "application/json",
+                    }
+                )
+        return {"resources": resources}
+
+    def _handle_resource_templates_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "resourceTemplates": [
+                {
+                    "uriTemplate": self.RECORD_URI_PREFIX + "{index}",
+                    "name": "Captured record by index",
+                    "description": (
+                        "Drill into a single record without re-fetching the "
+                        "whole list. Index is 0-based over the in-memory "
+                        "buffer, oldest first."
+                    ),
+                    "mimeType": "application/json",
+                },
+                {
+                    "uriTemplate": self.SPOOL_URI_PREFIX + "{limit}",
+                    "name": "Spooled record archive readback",
+                    "description": (
+                        "Records evicted from the in-memory buffer to the "
+                        "JSONL spool. The segment is the maximum number of "
+                        "records to read back."
+                    ),
+                    "mimeType": "application/json",
+                },
+            ]
+        }
+
+    def _resource_scope(self) -> Tuple[str, str]:
+        return "application/json", _dumps(self._tool_scope_describe({}))
+
+    def _resource_ca(self) -> Tuple[str, str]:
+        interceptor = self._active_interceptor()
+        paths = dict(interceptor.export_ca_certificates(None) or {})
+        pem_path = (
+            paths.get("ca_cert")
+            or paths.get("cert")
+            or next(
+                (v for k, v in sorted(paths.items()) if str(v).endswith(".pem")), None
+            )
+        )
+        if not pem_path:
+            raise ToolError(
+                "the proxy session exported no CA certificate path; "
+                f"available keys: {sorted(paths)}"
+            )
+        try:
+            with open(pem_path, "r", encoding="utf-8") as handle:
+                return "application/x-pem-file", handle.read()
+        except OSError as exc:
+            raise ToolError(f"cannot read CA certificate {pem_path}: {exc}") from exc
+
+    def _resource_record(self, raw_index: str) -> Tuple[str, str]:
+        try:
+            index = int(raw_index)
+        except ValueError:
+            raise ToolError(
+                f"record index must be an integer, got {raw_index!r}"
+            ) from None
+        interceptor = self._active_interceptor()
+        records = interceptor.get_records()
+        if index < 0 or index >= len(records):
+            raise ToolError(
+                f"no record at index {index}; {len(records)} record(s) buffered"
+            )
+        payload = self._summarize_record(records[index])
+        self._require_recorded_host(payload)
+        return "application/json", _dumps(payload)
+
+    def _resource_spool(self, raw_limit: str) -> Tuple[str, str]:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            raise ToolError(
+                f"spool limit must be an integer, got {raw_limit!r}"
+            ) from None
+        if limit < 1 or limit > 500:
+            raise ToolError("spool limit must be between 1 and 500")
+        interceptor = self._active_interceptor()
+        rows = list(interceptor.get_spooled_records(limit=limit) or [])
+        for row in rows:
+            self._require_recorded_host(row)
+        return "application/json", _dumps({"returned": len(rows), "records": rows})
+
+    def _require_recorded_host(self, payload: Dict[str, Any]) -> None:
+        """Re-check a captured record's host against the current scope.
+
+        proxy_start already gates the target, so a buffered record is
+        in-scope by construction. This matters when the scope is narrowed
+        after capture: stale records for a host no longer authorized must not
+        be readable just because they were collected earlier.
+        """
+        host = payload.get("host")
+        if not isinstance(host, str) or not host:
+            return
+        self._require_scope(host)
+
+    def _handle_resources_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise ToolError("resources/read requires a string 'uri'")
+
+        if uri == self.SCOPE_URI:
+            mime, text = self._resource_scope()
+        elif uri == self.CA_URI:
+            mime, text = self._resource_ca()
+        elif uri.startswith(self.RECORD_URI_PREFIX):
+            mime, text = self._resource_record(uri[len(self.RECORD_URI_PREFIX) :])
+        elif uri.startswith(self.SPOOL_URI_PREFIX):
+            mime, text = self._resource_spool(uri[len(self.SPOOL_URI_PREFIX) :])
+        else:
+            raise ToolError(f"unknown resource uri {uri!r}")
+
+        return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
+
+    # -------------------------------------------------------------- prompts
+
+    def _scope_preamble(self) -> str:
+        """Every prompt opens with this, so scope is in context before tools."""
+        if self._scope.is_empty():
+            return (
+                "AUTHORIZATION: no scope is configured on this server, so every "
+                "traffic-generating tool will refuse. Stop and tell the operator "
+                "to set EVILWAF_MCP_ALLOWED_TARGETS or EVILWAF_MCP_SCOPE_FILE to "
+                "the hosts they are explicitly authorized to test. Do not attempt "
+                "to work around this."
+            )
+        return (
+            "AUTHORIZATION: this server is restricted to "
+            f"{', '.join(self._scope.entries)}. Anything outside that is refused, "
+            "and a refusal is an authorization boundary, not an error to retry or "
+            "work around. Confirm the target is in scope with scope_describe "
+            "before sending traffic."
+        )
+
+    def _prompt_definitions(self) -> Dict[str, Dict[str, Any]]:
+        target_arg = {
+            "name": "target",
+            "description": "Target URL or host, which must be inside the scope.",
+            "required": True,
+        }
+        return {
+            "waf_bypass_assessment": {
+                "description": (
+                    "Fingerprint the WAF, run traffic through the proxy and "
+                    "report which techniques passed or were blocked."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Assess WAF bypass behaviour for {target}.\n\n"
+                    "1. scope_describe with target={target} to confirm it is "
+                    "authorized.\n"
+                    "2. waf_detect against {target} to fingerprint the vendor.\n"
+                    "3. proxy_start with target={target}; note the listen "
+                    "address it returns.\n"
+                    "4. Drive the tool under test through that proxy address.\n"
+                    "5. proxy_get_metrics for pass and block counts, then "
+                    "proxy_get_records to see which requests were blocked.\n"
+                    "6. proxy_stop when finished.\n\n"
+                    "Report what the evidence supports: a request passing the "
+                    "WAF is not proof the payload reached anything exploitable."
+                ),
+            },
+            "origin_discovery": {
+                "description": (
+                    "Hunt for the origin behind a WAF or CDN, then confirm a "
+                    "candidate by addressing it directly."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Find the origin server behind {target}.\n\n"
+                    "1. scope_describe with target={target}.\n"
+                    "2. origin_hunt against {target}. This fans out many "
+                    "outbound probes, so run it once and work from the "
+                    "result.\n"
+                    "3. Read the candidate grades, not just the confidence "
+                    "numbers. A content match can be another CDN node, a "
+                    "shared host or a cache; a certificate match is bound to "
+                    "the name.\n"
+                    "4. To confirm a candidate, proxy_start with "
+                    "target={target} and override_ip set to that IP, then send "
+                    "traffic and compare responses. override_ip is scope "
+                    "checked separately, so an unauthorized IP is refused.\n"
+                    "5. proxy_stop when finished.\n\n"
+                    "State the evidence grade for any IP you report."
+                ),
+            },
+            "rate_limit_evasion": {
+                "description": (
+                    "Observe rate limiting and rotate identity between "
+                    "requests when blocks appear."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Investigate rate limiting on {target}.\n\n"
+                    "1. scope_describe with target={target}.\n"
+                    "2. rotation_status to see which layers are available; Tor "
+                    "and TLS rotation need their own setup.\n"
+                    "3. proxy_start with target={target}.\n"
+                    "4. Drive traffic and poll proxy_get_metrics; a rising "
+                    "blocked_records count is the signal.\n"
+                    "5. When blocks appear, rotation_rotate the relevant layer "
+                    "and compare the block rate before and after.\n"
+                    "6. proxy_stop when finished.\n\n"
+                    "Keep volume proportionate to what the engagement "
+                    "authorizes; this is a rate limit study, not a load test."
+                ),
+            },
+        }
+
+    def _handle_prompts_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "prompts": [
+                {
+                    "name": name,
+                    "description": spec["description"],
+                    "arguments": spec["arguments"],
+                }
+                for name, spec in self._prompt_definitions().items()
+            ]
+        }
+
+    def _handle_prompts_get(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise ToolError("prompts/get requires a string 'name'")
+        spec = self._prompt_definitions().get(name)
+        if spec is None:
+            raise ToolError(f"unknown prompt {name!r}")
+
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            raise ToolError("'arguments' must be an object")
+        target = args.get("target")
+        if not isinstance(target, str) or not target:
+            raise ToolError(f"prompt {name!r} requires a string 'target' argument")
+
+        text = f"{self._scope_preamble()}\n\n" + spec["body"].format(target=target)
+        return {
+            "description": spec["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
 
     # ----------------------------------------------------------- tool table
 
@@ -880,8 +1183,13 @@ class EvilWAFMCPServer:
         return {"layer": "tls", "rotated": True, "profile": name}
 
 
+def _dumps(payload: Any) -> str:
+    """Canonical JSON for both tool results and resource contents."""
+    return json.dumps(payload, indent=2, default=str, sort_keys=True)
+
+
 def _tool_result(payload: Any, is_error: bool = False) -> Dict[str, Any]:
-    text = json.dumps(payload, indent=2, default=str, sort_keys=True)
+    text = _dumps(payload)
     result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
     if isinstance(payload, dict):
         result["structuredContent"] = payload

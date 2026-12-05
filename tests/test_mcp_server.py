@@ -2,6 +2,7 @@ import io
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 from unittest import mock
@@ -802,3 +803,310 @@ class MainTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def call_method(server, method, params=None, msg_id=1):
+    """Call a non-tool JSON-RPC method and return (error, result)."""
+    response = server.handle_message(
+        {"jsonrpc": "2.0", "id": msg_id, "method": method, "params": params or {}}
+    )
+    if "error" in response:
+        return response["error"], None
+    return None, response["result"]
+
+
+def read_resource(server, uri):
+    err, result = call_method(server, "resources/read", {"uri": uri})
+    if err is not None:
+        return err, None
+    return None, result["contents"][0]
+
+
+class CapabilityAdvertisementTest(unittest.TestCase):
+    def test_resources_and_prompts_are_advertised(self):
+        server, _ = make_server()
+        _err, result = call_method(
+            server, "initialize", {"protocolVersion": "2025-06-18", "capabilities": {}}
+        )
+        caps = result["capabilities"]
+        # A client that does not see the capability will never call the
+        # methods, so advertising is part of the feature, not decoration.
+        self.assertIn("resources", caps)
+        self.assertIn("prompts", caps)
+        self.assertFalse(caps["resources"]["subscribe"])
+
+
+class ResourceListingTest(unittest.TestCase):
+    def test_scope_is_listed_without_a_proxy_session(self):
+        server, _ = make_server()
+        _err, result = call_method(server, "resources/list")
+        uris = [r["uri"] for r in result["resources"]]
+        self.assertEqual(uris, [ms.EvilWAFMCPServer.SCOPE_URI])
+
+    def test_listing_grows_with_captured_records(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record()
+        created[0].add_record(status=403, blocked=True)
+        _err, result = call_method(server, "resources/list")
+        uris = [r["uri"] for r in result["resources"]]
+        self.assertEqual(
+            uris,
+            [
+                ms.EvilWAFMCPServer.SCOPE_URI,
+                ms.EvilWAFMCPServer.CA_URI,
+                "evilwaf://records/0",
+                "evilwaf://records/1",
+            ],
+        )
+
+    def test_every_listed_resource_declares_a_mime_type(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record()
+        _err, result = call_method(server, "resources/list")
+        for entry in result["resources"]:
+            with self.subTest(uri=entry["uri"]):
+                self.assertTrue(entry["mimeType"])
+                self.assertTrue(entry["description"])
+
+    def test_templates_are_listed(self):
+        server, _ = make_server()
+        _err, result = call_method(server, "resources/templates/list")
+        templates = [r["uriTemplate"] for r in result["resourceTemplates"]]
+        self.assertIn("evilwaf://records/{index}", templates)
+        self.assertIn("evilwaf://spool/{limit}", templates)
+
+
+class ResourceReadTest(unittest.TestCase):
+    def test_scope_resource_matches_the_tool(self):
+        server, _ = make_server()
+        _err, content = read_resource(server, ms.EvilWAFMCPServer.SCOPE_URI)
+        self.assertEqual(content["mimeType"], "application/json")
+        payload = json.loads(content["text"])
+        self.assertEqual(payload["scope_entries"], [IN_SCOPE, "10.0.0.0/8"])
+        self.assertTrue(payload["scope_configured"])
+
+    def test_scope_resource_is_readable_with_no_scope_configured(self):
+        # The scope resource must work precisely when nothing is configured,
+        # since that is the condition a client needs to discover.
+        server = ms.EvilWAFMCPServer()
+        _err, content = read_resource(server, ms.EvilWAFMCPServer.SCOPE_URI)
+        payload = json.loads(content["text"])
+        self.assertFalse(payload["scope_configured"])
+        self.assertIn("notice", payload)
+
+    def test_record_resource_returns_one_record(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record(status=200)
+        created[0].add_record(status=403, blocked=True)
+        _err, content = read_resource(server, "evilwaf://records/1")
+        payload = json.loads(content["text"])
+        self.assertEqual(payload["status_code"], 403)
+        self.assertTrue(payload["blocked"])
+
+    def test_ca_resource_returns_pem(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        with tempfile.TemporaryDirectory() as d:
+            pem = os.path.join(d, "ca.pem")
+            with open(pem, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nxyz\n")
+            created[0].export_ca_certificates = lambda export_dir=None: {"ca_cert": pem}
+            _err, content = read_resource(server, ms.EvilWAFMCPServer.CA_URI)
+        self.assertEqual(content["mimeType"], "application/x-pem-file")
+        self.assertIn("BEGIN CERTIFICATE", content["text"])
+
+    def test_ca_resource_reports_an_unreadable_path(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].export_ca_certificates = lambda export_dir=None: {
+            "ca_cert": "/nonexistent/ca.pem"
+        }
+        err, _ = read_resource(server, ms.EvilWAFMCPServer.CA_URI)
+        self.assertIn("cannot read CA certificate", err["message"])
+
+    def test_ca_resource_when_no_path_is_exported(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].export_ca_certificates = lambda export_dir=None: {}
+        err, _ = read_resource(server, ms.EvilWAFMCPServer.CA_URI)
+        self.assertIn("exported no CA certificate path", err["message"])
+
+    def test_ca_resource_falls_back_to_any_pem_value(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        with tempfile.TemporaryDirectory() as d:
+            pem = os.path.join(d, "other.pem")
+            with open(pem, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nfallback\n")
+            created[0].export_ca_certificates = lambda export_dir=None: {"zz": pem}
+            _err, content = read_resource(server, ms.EvilWAFMCPServer.CA_URI)
+        self.assertIn("fallback", content["text"])
+
+    def test_spool_resource_reads_back_archived_records(self):
+        server, _created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        # FakeInterceptor's spool row is for spooled.test, which is outside
+        # the scope, so widen it rather than weakening the check under test.
+        server._scope = TargetScope([IN_SCOPE, "spooled.test"])
+        _err, content = read_resource(server, "evilwaf://spool/5")
+        payload = json.loads(content["text"])
+        self.assertEqual(payload["returned"], 1)
+        self.assertTrue(payload["records"][0]["blocked"])
+
+
+class ResourceErrorTest(unittest.TestCase):
+    def test_unknown_uri(self):
+        server, _ = make_server()
+        err, _ = read_resource(server, "evilwaf://nope")
+        self.assertIn("unknown resource uri", err["message"])
+
+    def test_missing_uri(self):
+        server, _ = make_server()
+        err, _ = call_method(server, "resources/read", {})
+        self.assertIn("requires a string 'uri'", err["message"])
+
+    def test_non_string_uri(self):
+        server, _ = make_server()
+        err, _ = call_method(server, "resources/read", {"uri": 5})
+        self.assertIn("requires a string 'uri'", err["message"])
+
+    def test_record_read_without_a_proxy_session(self):
+        server, _ = make_server()
+        err, _ = read_resource(server, "evilwaf://records/0")
+        self.assertIn("no proxy session", err["message"])
+
+    def test_record_index_out_of_range(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record()
+        err, _ = read_resource(server, "evilwaf://records/9")
+        self.assertIn("no record at index 9", err["message"])
+
+    def test_negative_record_index(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record()
+        err, _ = read_resource(server, "evilwaf://records/-1")
+        self.assertIn("no record at index -1", err["message"])
+
+    def test_non_integer_record_index(self):
+        server, _ = make_server()
+        err, _ = read_resource(server, "evilwaf://records/abc")
+        self.assertIn("must be an integer", err["message"])
+
+    def test_non_integer_spool_limit(self):
+        server, _ = make_server()
+        err, _ = read_resource(server, "evilwaf://spool/abc")
+        self.assertIn("must be an integer", err["message"])
+
+    def test_spool_limit_bounds(self):
+        server, _ = make_server()
+        for bad in ("0", "501"):
+            with self.subTest(limit=bad):
+                err, _ = read_resource(server, f"evilwaf://spool/{bad}")
+                self.assertIn("between 1 and 500", err["message"])
+
+
+class ResourceScopeEnforcementTest(unittest.TestCase):
+    """Resource reads apply the same scope rule as tools (issue #47)."""
+
+    def test_record_for_a_now_out_of_scope_host_is_refused(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record(host=IN_SCOPE)
+        # Narrowing the scope after capture must not leave stale records
+        # readable: the record was in scope when collected, not now.
+        server._scope = TargetScope(["other.test"])
+        err, _ = read_resource(server, "evilwaf://records/0")
+        self.assertIn("authorization scope refused", err["message"])
+
+    def test_spool_rows_are_scope_checked(self):
+        server, _ = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        # The fake's spool row is for spooled.test, outside the scope.
+        err, _ = read_resource(server, "evilwaf://spool/5")
+        self.assertIn("authorization scope refused", err["message"])
+
+    def test_record_without_a_host_is_not_refused(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": f"http://{IN_SCOPE}/"})
+        created[0].add_record(host="")
+        _err, content = read_resource(server, "evilwaf://records/0")
+        self.assertIsNotNone(content)
+
+
+class PromptTest(unittest.TestCase):
+    def test_prompts_are_listed_with_arguments(self):
+        server, _ = make_server()
+        _err, result = call_method(server, "prompts/list")
+        names = [p["name"] for p in result["prompts"]]
+        self.assertEqual(
+            names,
+            ["waf_bypass_assessment", "origin_discovery", "rate_limit_evasion"],
+        )
+        for prompt in result["prompts"]:
+            with self.subTest(prompt=prompt["name"]):
+                self.assertTrue(prompt["description"])
+                self.assertEqual(prompt["arguments"][0]["name"], "target")
+                self.assertTrue(prompt["arguments"][0]["required"])
+
+    def test_every_prompt_opens_with_the_scope(self):
+        # The point of the preamble: scope is in context before any tool runs.
+        server, _ = make_server()
+        for name in ("waf_bypass_assessment", "origin_discovery", "rate_limit_evasion"):
+            with self.subTest(prompt=name):
+                _err, result = call_method(
+                    server, "prompts/get", {"name": name, "arguments": {"target": IN_SCOPE}}
+                )
+                text = result["messages"][0]["content"]["text"]
+                self.assertTrue(text.startswith("AUTHORIZATION:"))
+                self.assertIn(IN_SCOPE, text)
+
+    def test_prompt_preamble_when_no_scope_is_configured(self):
+        server = ms.EvilWAFMCPServer()
+        _err, result = call_method(
+            server,
+            "prompts/get",
+            {"name": "origin_discovery", "arguments": {"target": IN_SCOPE}},
+        )
+        text = result["messages"][0]["content"]["text"]
+        self.assertIn("no scope is configured", text)
+        self.assertIn("Do not attempt to work around this", text)
+
+    def test_prompt_body_interpolates_the_target(self):
+        server, _ = make_server()
+        _err, result = call_method(
+            server,
+            "prompts/get",
+            {"name": "waf_bypass_assessment", "arguments": {"target": "app.target.test"}},
+        )
+        text = result["messages"][0]["content"]["text"]
+        self.assertIn("target=app.target.test", text)
+        self.assertNotIn("{target}", text)
+
+    def test_unknown_prompt(self):
+        server, _ = make_server()
+        err, _ = call_method(server, "prompts/get", {"name": "nope"})
+        self.assertIn("unknown prompt", err["message"])
+
+    def test_prompt_name_must_be_a_string(self):
+        server, _ = make_server()
+        err, _ = call_method(server, "prompts/get", {"name": 5})
+        self.assertIn("requires a string 'name'", err["message"])
+
+    def test_prompt_requires_a_target(self):
+        server, _ = make_server()
+        err, _ = call_method(server, "prompts/get", {"name": "origin_discovery"})
+        self.assertIn("requires a string 'target'", err["message"])
+
+    def test_prompt_arguments_must_be_an_object(self):
+        server, _ = make_server()
+        # A non-empty non-dict: `[] or {}` would coerce to {} and fall
+        # through to the missing-target branch instead.
+        err, _ = call_method(
+            server, "prompts/get", {"name": "origin_discovery", "arguments": [1]}
+        )
+        self.assertIn("must be an object", err["message"])
