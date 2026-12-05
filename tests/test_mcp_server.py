@@ -22,7 +22,6 @@ from core.models import (  # noqa: E402
 )
 import core.mcp_server as ms  # noqa: E402
 
-
 IN_SCOPE = "target.test"
 OUT_OF_SCOPE = "https://not-authorized.example/"
 
@@ -78,7 +77,9 @@ class FakeInterceptor:
     def add_record(self, host="target.test", status=200, blocked=False):
         self._records.append(
             ProxyRecord(
-                request=InterceptedRequest(method="GET", host=host, path="/", timestamp=1.0),
+                request=InterceptedRequest(
+                    method="GET", host=host, path="/", timestamp=1.0
+                ),
                 response=InterceptedResponse(status_code=status),
                 passed=not blocked,
                 blocked=blocked,
@@ -120,7 +121,9 @@ class ArgumentCoercionTest(unittest.TestCase):
     def test_str_arg(self):
         self.assertEqual(ms._str_arg({"a": "x"}, "a"), "x")
         self.assertEqual(ms._str_arg({}, "a", required=False, default="d"), "d")
-        self.assertEqual(ms._str_arg({"a": None}, "a", required=False, default="d"), "d")
+        self.assertEqual(
+            ms._str_arg({"a": None}, "a", required=False, default="d"), "d"
+        )
         with self.assertRaises(ms.ToolError):
             ms._str_arg({}, "a")
         with self.assertRaises(ms.ToolError):
@@ -164,8 +167,12 @@ class ProtocolTest(unittest.TestCase):
     def test_initialize_echoes_supported_version(self):
         server, _ = make_server()
         resp = server.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
-             "params": {"protocolVersion": "2024-11-05"}}
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05"},
+            }
         )
         self.assertEqual(resp["result"]["protocolVersion"], "2024-11-05")
         self.assertEqual(resp["result"]["serverInfo"]["name"], "evilwaf")
@@ -187,12 +194,16 @@ class ProtocolTest(unittest.TestCase):
     def test_notifications_return_nothing(self):
         server, _ = make_server()
         self.assertIsNone(
-            server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            server.handle_message(
+                {"jsonrpc": "2.0", "method": "notifications/initialized"}
+            )
         )
         self.assertTrue(server._initialized)
         self.assertIsNone(server.handle_message({"jsonrpc": "2.0", "method": "other"}))
         self.assertIsNone(server.handle_message({"jsonrpc": "2.0"}))
-        self.assertIsNone(server.handle_message({"jsonrpc": "2.0", "method": "x", "params": 5}))
+        self.assertIsNone(
+            server.handle_message({"jsonrpc": "2.0", "method": "x", "params": 5})
+        )
 
     def test_malformed_requests(self):
         server, _ = make_server()
@@ -211,7 +222,9 @@ class ProtocolTest(unittest.TestCase):
             ms.INVALID_PARAMS,
         )
         self.assertEqual(
-            server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "nope"})["error"]["code"],
+            server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "nope"})[
+                "error"
+            ]["code"],
             ms.METHOD_NOT_FOUND,
         )
 
@@ -243,20 +256,31 @@ class ProtocolTest(unittest.TestCase):
     def test_unknown_and_malformed_tool_calls(self):
         server, _ = make_server()
         resp = server.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "nope", "arguments": {}}}
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "nope", "arguments": {}},
+            }
         )
         self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
         resp = server.handle_message(
-            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-             "params": {"name": "proxy_status", "arguments": 5}}
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "proxy_status", "arguments": 5},
+            }
         )
         self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
 
     def test_unexpected_tool_exception_is_reported_with_traceback(self):
         server, _ = make_server()
         schema, _impl = server._tools["proxy_status"]
-        server._tools["proxy_status"] = (schema, lambda args: (_ for _ in ()).throw(RuntimeError("boom")))
+        server._tools["proxy_status"] = (
+            schema,
+            lambda args: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
         is_error, payload = call_tool(server, "proxy_status")
         self.assertTrue(is_error)
         self.assertIn("RuntimeError: boom", payload["error"])
@@ -274,7 +298,9 @@ class ScopeToolTest(unittest.TestCase):
 
     def test_describe_tests_a_target(self):
         server, _ = make_server()
-        _, payload = call_tool(server, "scope_describe", {"target": f"https://{IN_SCOPE}/a"})
+        _, payload = call_tool(
+            server, "scope_describe", {"target": f"https://{IN_SCOPE}/a"}
+        )
         self.assertTrue(payload["allowed"])
         _, payload = call_tool(server, "scope_describe", {"target": OUT_OF_SCOPE})
         self.assertFalse(payload["allowed"])
@@ -311,10 +337,16 @@ class ProxyToolTest(unittest.TestCase):
     def test_start_status_and_duplicate_guard(self):
         server, created = make_server()
         is_error, payload = call_tool(
-            server, "proxy_start",
-            {"target": f"http://{IN_SCOPE}:8080/app", "listen_port": 0,
-             "intercept_https": False, "override_ip": "10.1.2.3",
-             "record_limit": 5000, "record_spool_path": "/tmp/spool.jsonl"},
+            server,
+            "proxy_start",
+            {
+                "target": f"http://{IN_SCOPE}:8080/app",
+                "listen_port": 0,
+                "intercept_https": False,
+                "override_ip": "10.1.2.3",
+                "record_limit": 5000,
+                "record_spool_path": "/tmp/spool.jsonl",
+            },
         )
         self.assertFalse(is_error)
         self.assertTrue(payload["started"])
@@ -329,10 +361,15 @@ class ProxyToolTest(unittest.TestCase):
         self.assertTrue(status["running"])
         self.assertEqual(status["https_intercepted"], 2)
 
-        is_error, dup = call_tool(server, "proxy_start", {"target": IN_SCOPE})
-        self.assertTrue(is_error)
-        self.assertIn("already running", dup["error"])
-        self.assertEqual(len(created), 1)
+        # The first session took an ephemeral port, so a second start is a
+        # legitimate concurrent session now (#48) rather than a refusal.
+        is_error, second = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0}
+        )
+        self.assertFalse(is_error)
+        self.assertNotEqual(second["session_id"], payload["session_id"])
+        self.assertEqual(second["active_sessions"], 2)
+        self.assertEqual(len(created), 2)
 
     def test_start_propagates_bind_failure(self):
         server, created = make_server()
@@ -362,14 +399,18 @@ class ProxyToolTest(unittest.TestCase):
     def test_status_and_record_tools_without_session(self):
         server, _ = make_server()
         _, status = call_tool(server, "proxy_status")
-        self.assertEqual(status, {"running": False, "target": None})
+        self.assertEqual(status, {"running": False, "target": None, "sessions": 0})
 
         _, stopped = call_tool(server, "proxy_stop")
         self.assertFalse(stopped["stopped"])
         self.assertIn("no proxy session", stopped["reason"])
 
-        for name in ("proxy_get_records", "proxy_get_metrics",
-                     "proxy_clear_records", "proxy_export_ca"):
+        for name in (
+            "proxy_get_records",
+            "proxy_get_metrics",
+            "proxy_clear_records",
+            "proxy_export_ca",
+        ):
             is_error, payload = call_tool(server, name)
             self.assertTrue(is_error, name)
             self.assertIn("call proxy_start first", payload["error"])
@@ -454,7 +495,9 @@ class ProxyToolTest(unittest.TestCase):
     def test_real_interceptor_factory_is_used_by_default(self):
         server = ms.EvilWAFMCPServer(scope=TargetScope([IN_SCOPE]))
         with mock.patch("core.interceptor.create_interceptor") as factory:
-            factory.return_value = FakeInterceptor(listen_host="127.0.0.1", listen_port=1)
+            factory.return_value = FakeInterceptor(
+                listen_host="127.0.0.1", listen_port=1
+            )
             is_error, payload = call_tool(server, "proxy_start", {"target": IN_SCOPE})
         self.assertFalse(is_error)
         self.assertTrue(payload["started"])
@@ -462,8 +505,9 @@ class ProxyToolTest(unittest.TestCase):
 
 
 class WAFToolTest(unittest.TestCase):
-    def _fake_requests(self, status=403, headers=None, body="blocked",
-                       raise_exc=None, cookies=None):
+    def _fake_requests(
+        self, status=403, headers=None, body="blocked", raise_exc=None, cookies=None
+    ):
         module = types.ModuleType("requests")
 
         class RequestException(Exception):
@@ -578,12 +622,21 @@ class OriginToolTest(unittest.TestCase):
         hunter_cls = mock.Mock()
         hunter_cls.return_value = types.SimpleNamespace(hunt=mock.Mock())
 
-        with mock.patch("chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls), \
-             mock.patch("asyncio.run", return_value=report):
+        with (
+            mock.patch("chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls),
+            mock.patch("asyncio.run", return_value=report),
+        ):
             is_error, payload = call_tool(
-                server, "origin_hunt",
-                {"target": f"https://{IN_SCOPE}/", "verify": False, "enrich": False,
-                 "scanner_concurrency": 2, "scanner_timeout": 30, "limit": 5},
+                server,
+                "origin_hunt",
+                {
+                    "target": f"https://{IN_SCOPE}/",
+                    "verify": False,
+                    "enrich": False,
+                    "scanner_concurrency": 2,
+                    "scanner_timeout": 30,
+                    "limit": 5,
+                },
             )
 
         self.assertFalse(is_error)
@@ -605,12 +658,21 @@ class OriginToolTest(unittest.TestCase):
     def test_hunt_handles_no_candidates_and_plain_enums(self):
         server, _ = make_server()
         report = types.SimpleNamespace(
-            target=IN_SCOPE, origin_candidates=[], sorted_candidates=[],
-            best_candidate=None, waf_vendor="unknown", waf_names=[],
-            total_sources_checked=3, duration=1.0, source_stats={}, verified_ips=[],
+            target=IN_SCOPE,
+            origin_candidates=[],
+            sorted_candidates=[],
+            best_candidate=None,
+            waf_vendor="unknown",
+            waf_names=[],
+            total_sources_checked=3,
+            duration=1.0,
+            source_stats={},
+            verified_ips=[],
         )
-        with mock.patch("chemistry.origin_server_ip.OriginServerIPHunter"), \
-             mock.patch("asyncio.run", return_value=report):
+        with (
+            mock.patch("chemistry.origin_server_ip.OriginServerIPHunter"),
+            mock.patch("asyncio.run", return_value=report),
+        ):
             _, payload = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
         self.assertIsNone(payload["best_candidate_ip"])
         self.assertEqual(payload["candidates"], [])
@@ -635,9 +697,19 @@ class RotationToolTest(unittest.TestCase):
 
     def test_status_reports_unavailable_layers(self):
         server, _ = make_server()
-        with mock.patch("chemistry.tor_rotator.TorRotator", side_effect=RuntimeError("no tor")), \
-             mock.patch("chemistry.tcp_options.TCPOptionsManipulator", side_effect=RuntimeError("no scapy")), \
-             mock.patch("chemistry.tls_rotator.TLSFingerprinter", side_effect=RuntimeError("no tls")):
+        with (
+            mock.patch(
+                "chemistry.tor_rotator.TorRotator", side_effect=RuntimeError("no tor")
+            ),
+            mock.patch(
+                "chemistry.tcp_options.TCPOptionsManipulator",
+                side_effect=RuntimeError("no scapy"),
+            ),
+            mock.patch(
+                "chemistry.tls_rotator.TLSFingerprinter",
+                side_effect=RuntimeError("no tls"),
+            ),
+        ):
             _, payload = call_tool(server, "rotation_status")
         for layer, msg in (("tor", "no tor"), ("tcp", "no scapy"), ("tls", "no tls")):
             self.assertFalse(payload[layer]["available"])
@@ -676,7 +748,9 @@ class RotationToolTest(unittest.TestCase):
         fake = mock.Mock()
         fake.rotate.return_value = {"name": "chrome"}
         fake.get_profile.return_value = {"name": "firefox"}
-        with mock.patch("chemistry.tcp_options.TCPOptionsManipulator", return_value=fake):
+        with mock.patch(
+            "chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
+        ):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
             self.assertEqual(payload["profile"], {"name": "chrome"})
             _, payload = call_tool(
@@ -688,7 +762,9 @@ class RotationToolTest(unittest.TestCase):
         server, _ = make_server()
         fake = mock.Mock()
         fake.rotate.return_value = None
-        with mock.patch("chemistry.tcp_options.TCPOptionsManipulator", return_value=fake):
+        with mock.patch(
+            "chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
+        ):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
         self.assertEqual(payload["profile"], {})
 
@@ -727,8 +803,14 @@ class ResultEncodingTest(unittest.TestCase):
 
     def test_error_response_shape(self):
         err = ms._error_response(3, ms.INTERNAL_ERROR, "bad")
-        self.assertEqual(err, {"jsonrpc": "2.0", "id": 3,
-                               "error": {"code": ms.INTERNAL_ERROR, "message": "bad"}})
+        self.assertEqual(
+            err,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "error": {"code": ms.INTERNAL_ERROR, "message": "bad"},
+            },
+        )
 
 
 class StdioTransportTest(unittest.TestCase):
@@ -761,8 +843,10 @@ class StdioTransportTest(unittest.TestCase):
         server, _ = make_server()
         stdin = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
         stdout = io.StringIO()
-        with mock.patch.object(ms.sys, "stdin", stdin), \
-             mock.patch.object(ms.sys, "stdout", stdout):
+        with (
+            mock.patch.object(ms.sys, "stdin", stdin),
+            mock.patch.object(ms.sys, "stdout", stdout),
+        ):
             ms.serve(server=server)
         self.assertEqual(json.loads(stdout.getvalue())["id"], 1)
 
@@ -777,26 +861,35 @@ class StdioTransportTest(unittest.TestCase):
 class MainTest(unittest.TestCase):
     def test_main_warns_when_scope_missing(self):
         stderr = io.StringIO()
-        with mock.patch.dict(os.environ, {SCOPE_ENV_VAR: ""}, clear=True), \
-             mock.patch.object(ms.sys, "stderr", stderr), \
-             mock.patch.object(ms, "serve", return_value=0) as serve:
+        with (
+            mock.patch.dict(os.environ, {SCOPE_ENV_VAR: ""}, clear=True),
+            mock.patch.object(ms.sys, "stderr", stderr),
+            mock.patch.object(ms, "serve", return_value=0) as serve,
+        ):
             self.assertEqual(ms.main([]), 0)
         self.assertIn("no authorization scope configured", stderr.getvalue())
         serve.assert_called_once()
 
     def test_main_is_quiet_when_scope_present(self):
         stderr = io.StringIO()
-        with mock.patch.dict(os.environ, {SCOPE_ENV_VAR: IN_SCOPE}, clear=True), \
-             mock.patch.object(ms.sys, "stderr", stderr), \
-             mock.patch.object(ms, "serve", return_value=0):
+        with (
+            mock.patch.dict(os.environ, {SCOPE_ENV_VAR: IN_SCOPE}, clear=True),
+            mock.patch.object(ms.sys, "stderr", stderr),
+            mock.patch.object(ms, "serve", return_value=0),
+        ):
             self.assertEqual(ms.main(), 0)
         self.assertEqual(stderr.getvalue(), "")
 
     def test_main_reports_unreadable_scope_file(self):
         stderr = io.StringIO()
-        with mock.patch.dict(
-            os.environ, {"EVILWAF_MCP_SCOPE_FILE": "/nonexistent/scope.txt"}, clear=True
-        ), mock.patch.object(ms.sys, "stderr", stderr):
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"EVILWAF_MCP_SCOPE_FILE": "/nonexistent/scope.txt"},
+                clear=True,
+            ),
+            mock.patch.object(ms.sys, "stderr", stderr),
+        ):
             self.assertEqual(ms.main(), 2)
         self.assertIn("cannot read scope file", stderr.getvalue())
 
@@ -1059,7 +1152,9 @@ class PromptTest(unittest.TestCase):
         for name in ("waf_bypass_assessment", "origin_discovery", "rate_limit_evasion"):
             with self.subTest(prompt=name):
                 _err, result = call_method(
-                    server, "prompts/get", {"name": name, "arguments": {"target": IN_SCOPE}}
+                    server,
+                    "prompts/get",
+                    {"name": name, "arguments": {"target": IN_SCOPE}},
                 )
                 text = result["messages"][0]["content"]["text"]
                 self.assertTrue(text.startswith("AUTHORIZATION:"))
@@ -1081,7 +1176,10 @@ class PromptTest(unittest.TestCase):
         _err, result = call_method(
             server,
             "prompts/get",
-            {"name": "waf_bypass_assessment", "arguments": {"target": "app.target.test"}},
+            {
+                "name": "waf_bypass_assessment",
+                "arguments": {"target": "app.target.test"},
+            },
         )
         text = result["messages"][0]["content"]["text"]
         self.assertIn("target=app.target.test", text)
@@ -1110,3 +1208,256 @@ class PromptTest(unittest.TestCase):
             server, "prompts/get", {"name": "origin_discovery", "arguments": [1]}
         )
         self.assertIn("must be an object", err["message"])
+
+
+class ConcurrentSessionTest(unittest.TestCase):
+    """Multiple proxies keyed by session_id (issue #48)."""
+
+    def _start(self, server, target=IN_SCOPE):
+        is_error, payload = call_tool(
+            server, "proxy_start", {"target": target, "listen_port": 0}
+        )
+        self.assertFalse(is_error, payload)
+        return payload["session_id"]
+
+    def test_sessions_keep_separate_records_and_metrics(self):
+        server, created = make_server()
+        a = self._start(server)
+        b = self._start(server)
+        created[0].add_record(status=200)
+        created[1].add_record(status=403, blocked=True)
+        created[1].add_record(status=403, blocked=True)
+
+        _, ra = call_tool(server, "proxy_get_records", {"session_id": a})
+        _, rb = call_tool(server, "proxy_get_records", {"session_id": b})
+        self.assertEqual(ra["returned"], 1)
+        self.assertEqual(rb["returned"], 2)
+
+        _, ma = call_tool(server, "proxy_get_metrics", {"session_id": a})
+        _, mb = call_tool(server, "proxy_get_metrics", {"session_id": b})
+        self.assertEqual(ma["session_id"], a)
+        self.assertEqual(mb["session_id"], b)
+        self.assertEqual(ma["total_records"], 1)
+        self.assertEqual(mb["total_records"], 2)
+
+    def test_session_id_is_optional_while_only_one_is_open(self):
+        # This is what keeps existing single-session registrations working.
+        server, created = make_server()
+        self._start(server)
+        created[0].add_record()
+        for name in (
+            "proxy_status",
+            "proxy_get_records",
+            "proxy_get_metrics",
+            "proxy_export_ca",
+        ):
+            with self.subTest(tool=name):
+                is_error, _ = call_tool(server, name)
+                self.assertFalse(is_error)
+
+    def test_ambiguous_calls_error_instead_of_guessing(self):
+        server, _ = make_server()
+        self._start(server)
+        self._start(server)
+        for name in (
+            "proxy_status",
+            "proxy_get_records",
+            "proxy_get_metrics",
+            "proxy_clear_records",
+            "proxy_export_ca",
+            "proxy_stop",
+        ):
+            with self.subTest(tool=name):
+                is_error, payload = call_tool(server, name)
+                self.assertTrue(is_error)
+                self.assertIn("2 proxy sessions are open", payload["error"])
+
+    def test_unknown_session_id_lists_the_open_ones(self):
+        server, _ = make_server()
+        sid = self._start(server)
+        is_error, payload = call_tool(
+            server, "proxy_get_records", {"session_id": "nope"}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("unknown session_id 'nope'", payload["error"])
+        self.assertIn(sid, payload["error"])
+
+    def test_list_sessions(self):
+        server, _ = make_server()
+        a = self._start(server)
+        b = self._start(server)
+        _, payload = call_tool(server, "proxy_list_sessions")
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["max_sessions"], ms.MAX_SESSIONS)
+        ids = [s["session_id"] for s in payload["sessions"]]
+        self.assertEqual(ids, [a, b])
+        for entry in payload["sessions"]:
+            with self.subTest(session=entry["session_id"]):
+                self.assertTrue(entry["running"])
+                self.assertTrue(entry["listen_address"])
+                self.assertGreaterEqual(entry["uptime_seconds"], 0)
+
+    def test_session_cap_is_enforced(self):
+        server, _ = make_server()
+        for _ in range(ms.MAX_SESSIONS):
+            self._start(server)
+        is_error, payload = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("session cap reached", payload["error"])
+        self.assertIn(f"{ms.MAX_SESSIONS} proxies", payload["error"])
+
+    def test_explicit_port_clash_is_refused(self):
+        server, _ = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 9999})
+        is_error, payload = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "listen_port": 9999}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("already used by session", payload["error"])
+        self.assertIn("listen_port 0", payload["error"])
+
+    def test_stopping_one_session_leaves_the_other(self):
+        server, created = make_server()
+        a = self._start(server)
+        b = self._start(server)
+        _, payload = call_tool(server, "proxy_stop", {"session_id": a})
+        self.assertTrue(payload["stopped"])
+        self.assertEqual(payload["remaining_sessions"], 1)
+        self.assertTrue(created[0].stopped)
+        self.assertFalse(created[1].stopped)
+        # The survivor is now unambiguous again.
+        _, status = call_tool(server, "proxy_status")
+        self.assertEqual(status["session_id"], b)
+
+    def test_stop_all(self):
+        server, created = make_server()
+        self._start(server)
+        self._start(server)
+        _, payload = call_tool(server, "proxy_stop", {"all": True})
+        self.assertEqual(payload["stopped"], 2)
+        self.assertTrue(all(c.stopped for c in created))
+        _, listed = call_tool(server, "proxy_list_sessions")
+        self.assertEqual(listed["count"], 0)
+
+    def test_close_stops_every_session(self):
+        # Without this, a disconnecting client leaves listeners bound.
+        server, created = make_server()
+        self._start(server)
+        self._start(server)
+        result = server.close()
+        self.assertEqual(result["stopped"], 2)
+        self.assertTrue(all(c.stopped for c in created))
+
+    def test_serve_closes_sessions_at_eof(self):
+        server, created = make_server()
+        self._start(server)
+        ms.serve(stdin=io.StringIO(""), stdout=io.StringIO(), server=server)
+        self.assertTrue(created[0].stopped)
+
+    def test_dead_sessions_are_reaped_so_the_cap_reflects_reality(self):
+        server, created = make_server()
+        for _ in range(ms.MAX_SESSIONS):
+            self._start(server)
+        # A listener that died must not keep occupying a cap slot.
+        created[0].started = False
+        is_error, payload = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0}
+        )
+        self.assertFalse(is_error, payload)
+
+    def test_stop_with_no_sessions_reports_cleanly(self):
+        server, _ = make_server()
+        _, payload = call_tool(server, "proxy_stop")
+        self.assertFalse(payload["stopped"])
+        self.assertIn("no proxy session", payload["reason"])
+
+    def test_stop_all_with_no_sessions(self):
+        server, _ = make_server()
+        _, payload = call_tool(server, "proxy_stop", {"all": True})
+        self.assertEqual(payload["stopped"], 0)
+
+
+class SessionScopedResourceTest(unittest.TestCase):
+    """Resource URIs name their session when several are open (issue #48)."""
+
+    def _start(self, server):
+        _, payload = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0}
+        )
+        return payload["session_id"]
+
+    def test_short_uris_are_listed_for_a_single_session(self):
+        server, created = make_server()
+        self._start(server)
+        created[0].add_record()
+        _err, result = call_method(server, "resources/list")
+        uris = [r["uri"] for r in result["resources"]]
+        self.assertIn("evilwaf://records/0", uris)
+        self.assertIn("evilwaf://ca/certificate", uris)
+
+    def test_listing_qualifies_uris_once_several_sessions_exist(self):
+        server, created = make_server()
+        a = self._start(server)
+        b = self._start(server)
+        created[0].add_record()
+        created[1].add_record()
+        _err, result = call_method(server, "resources/list")
+        uris = [r["uri"] for r in result["resources"]]
+        self.assertIn(f"evilwaf://sessions/{a}/records/0", uris)
+        self.assertIn(f"evilwaf://sessions/{b}/records/0", uris)
+        # No bare record URI, which would be ambiguous.
+        self.assertNotIn("evilwaf://records/0", uris)
+
+    def test_qualified_uri_reads_the_named_session(self):
+        server, created = make_server()
+        a = self._start(server)
+        b = self._start(server)
+        created[0].add_record(status=200)
+        created[1].add_record(status=403, blocked=True)
+        _err, content = read_resource(server, f"evilwaf://sessions/{a}/records/0")
+        self.assertEqual(json.loads(content["text"])["status_code"], 200)
+        _err, content = read_resource(server, f"evilwaf://sessions/{b}/records/0")
+        self.assertEqual(json.loads(content["text"])["status_code"], 403)
+
+    def test_bare_uri_is_ambiguous_with_several_sessions(self):
+        server, created = make_server()
+        self._start(server)
+        self._start(server)
+        created[0].add_record()
+        err, _ = read_resource(server, "evilwaf://records/0")
+        self.assertIn("2 proxy sessions are open", err["message"])
+
+    def test_qualified_ca_and_spool_uris(self):
+        server, created = make_server()
+        a = self._start(server)
+        self._start(server)
+        server._scope = TargetScope([IN_SCOPE, "spooled.test"])
+        with tempfile.TemporaryDirectory() as d:
+            pem = os.path.join(d, "ca.pem")
+            with open(pem, "w", encoding="utf-8") as fh:
+                fh.write("-----BEGIN CERTIFICATE-----\nq\n")
+            created[0].export_ca_certificates = lambda export_dir=None: {"ca_cert": pem}
+            _err, content = read_resource(
+                server, f"evilwaf://sessions/{a}/ca/certificate"
+            )
+            self.assertIn("BEGIN CERTIFICATE", content["text"])
+        _err, content = read_resource(server, f"evilwaf://sessions/{a}/spool/5")
+        self.assertEqual(json.loads(content["text"])["returned"], 1)
+
+    def test_malformed_session_uri(self):
+        server, _ = make_server()
+        for bad in (
+            "evilwaf://sessions/",
+            "evilwaf://sessions/s1",
+            "evilwaf://sessions//records/0",
+        ):
+            with self.subTest(uri=bad):
+                err, _ = read_resource(server, bad)
+                self.assertIn("must look like", err["message"])
+
+    def test_non_evilwaf_scheme_is_rejected(self):
+        server, _ = make_server()
+        err, _ = read_resource(server, "http://example.com/x")
+        self.assertIn("unknown resource uri", err["message"])
