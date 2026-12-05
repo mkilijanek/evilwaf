@@ -1508,7 +1508,7 @@ class EvilWAFMCPServer:
 
     # Transport techniques this codebase actually implements. These are the
     # names the interceptor records in ProxyRecord.technique_applied; there is
-    # no payload-mutation engine here (see #78), so technique_list reports
+    # no payload-mutation engine here (see #79), so technique_list reports
     # what exists rather than inventing names a caller could not rely on.
     TECHNIQUES: Dict[str, str] = {
         "tcp_fp": "Rotate TCP option fingerprints per request "
