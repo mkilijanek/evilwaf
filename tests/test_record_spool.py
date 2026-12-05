@@ -62,8 +62,7 @@ class RecordSpoolTest(unittest.TestCase):
     def test_append_record_spills_oldest_when_buffer_full(self):
         with tempfile.TemporaryDirectory() as d:
             inter = i.Interceptor(record_limit=1000, record_spool_path=f"{d}/records.jsonl")
-            inter._records = i.deque(maxlen=1)
-            inter._record_store.buffer = inter._records
+            inter._record_store.buffer = i.deque(maxlen=1)
             old = i.ProxyRecord(
                 request=i.InterceptedRequest(timestamp=1.0, method="GET", host="old.example", path="/a"),
                 response=i.InterceptedResponse(status_code=200, response_time=0.1),
@@ -80,8 +79,9 @@ class RecordSpoolTest(unittest.TestCase):
             )
             inter._append_record(old)
             inter._append_record(new)
-            self.assertEqual(len(inter._records), 1)
-            self.assertEqual(inter._records[0].request.host, "new.example")
+            buffer = inter._record_store.buffer
+            self.assertEqual(len(buffer), 1)
+            self.assertEqual(buffer[0].request.host, "new.example")
             spilled = inter.get_spooled_records(limit=10)
             self.assertTrue(spilled)
             payload = spilled[-1]
@@ -272,8 +272,6 @@ class RecordSpoolTest(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(apply=mock.Mock(return_value={"tcp": {"profile": "p"}, "tor": {"active": False}})),
             advisor=mock.Mock(advise=mock.Mock(return_value=i.AdvisorDecision(action="forward"))),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda code: code == 403,
             record_sink=sink,
         )
@@ -287,6 +285,71 @@ class RecordSpoolTest(unittest.TestCase):
             out = handler._handle_h1_to_h1()
         self.assertEqual(len(out), 1)
         sink.assert_called_once()
+
+    def test_h2_records_reach_metrics_and_spool(self):
+        """HTTP/2 records must be accounted for, not just buffered (#63).
+
+        The removed records_list fallback appended straight to the deque,
+        bypassing RecordStore.append - so HTTP/2 traffic was invisible to
+        get_metrics() and dropped on eviction instead of spooled. Wiring the
+        handler to a real Interceptor proves the accounting path is used.
+        """
+        with tempfile.TemporaryDirectory() as d:
+            inter = i.Interceptor(
+                record_limit=1000, record_spool_path=f"{d}/records.jsonl"
+            )
+            try:
+                handler = i.H2SessionHandler(
+                    client_tls=mock.Mock(),
+                    server_tls=mock.Mock(),
+                    host="h2.example",
+                    port=443,
+                    server_alpn="http/1.1",
+                    callbacks={},
+                    magic=mock.Mock(
+                        apply=mock.Mock(
+                            return_value={"tcp": {"profile": "p"}, "tor": {"active": False}}
+                        )
+                    ),
+                    advisor=mock.Mock(
+                        advise=mock.Mock(return_value=i.AdvisorDecision(action="forward"))
+                    ),
+                    is_waf_block=lambda code: code == 403,
+                    record_sink=inter._append_record,
+                )
+                req_raw = b"GET / HTTP/1.1\r\nHost: h2.example\r\n\r\n"
+                resp_raw = b"HTTP/1.1 200 OK\r\n\r\n"
+                with mock.patch.object(
+                    i.H1Parser,
+                    "read_message",
+                    side_effect=[(req_raw, b""), (resp_raw, b""), (b"", b"")],
+                ):
+                    handler._handle_h1_to_h1()
+
+                # The record is in the buffer AND counted in metrics. Before
+                # this change the fallback delivered the first without the
+                # second.
+                self.assertEqual(len(inter.get_records()), 1)
+                self.assertEqual(inter.get_metrics()["total_records"], 1)
+                self.assertEqual(inter.get_metrics()["passed_records"], 1)
+            finally:
+                inter.stop()
+
+    def test_record_sink_is_required(self):
+        # It used to default to None, and a caller that omitted it silently
+        # got an H2 session whose records skipped metrics and eviction.
+        with self.assertRaises(TypeError):
+            i.H2SessionHandler(
+                client_tls=mock.Mock(),
+                server_tls=mock.Mock(),
+                host="h",
+                port=443,
+                server_alpn="h2",
+                callbacks={},
+                magic=mock.Mock(),
+                advisor=mock.Mock(),
+                is_waf_block=lambda _: False,
+            )
 
     def test_interceptor_opens_and_closes_spool_file(self):
         with tempfile.TemporaryDirectory() as d:
