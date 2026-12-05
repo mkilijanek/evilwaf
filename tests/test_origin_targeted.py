@@ -479,3 +479,185 @@ class ProbeCertSANTest(unittest.TestCase):
         self.assertFalse(
             self._probe_with_san("example.com", [("IP Address", "example.com")])
         )
+
+
+class SubdomainOfTest(unittest.TestCase):
+    """Label-aware domain membership (issue #64)."""
+
+    def test_rejects_lookalike_domains(self):
+        # Each of these contains or ends with "example.com" but belongs to
+        # someone else; plain containment accepted all of them.
+        for host in (
+            "example.com.evil.net",
+            "notexample.com",
+            "evil-example.com",
+            "example.community",
+            "xexample.com",
+        ):
+            with self.subTest(host=host):
+                self.assertFalse(o._is_subdomain_of(host, "example.com"))
+                self.assertEqual(o._subdomain_prefix(host, "example.com"), "")
+
+    def test_accepts_the_apex_and_real_subdomains(self):
+        self.assertTrue(o._is_subdomain_of("example.com", "example.com"))
+        self.assertTrue(o._is_subdomain_of("a.example.com", "example.com"))
+        self.assertTrue(o._is_subdomain_of("deep.a.example.com", "example.com"))
+
+    def test_normalizes_case_wildcard_and_root_dot(self):
+        for host in ("A.EXAMPLE.COM", "a.example.com.", "*.a.example.com"):
+            with self.subTest(host=host):
+                self.assertTrue(o._is_subdomain_of(host, "example.com"))
+        self.assertEqual(o._subdomain_prefix("A.EXAMPLE.COM", "example.com"), "a")
+        self.assertEqual(o._subdomain_prefix("a.example.com.", "example.com"), "a")
+        self.assertEqual(o._subdomain_prefix("*.a.example.com", "example.com"), "a")
+
+    def test_prefix_is_empty_for_the_apex(self):
+        self.assertEqual(o._subdomain_prefix("example.com", "example.com"), "")
+        self.assertEqual(o._subdomain_prefix("*.example.com", "example.com"), "")
+
+    def test_prefix_slices_rather_than_replaces(self):
+        # str.replace is unanchored and global: "example.com.example.com"
+        # collapsed to "" and "a.example.com.b" mangled mid-string.
+        self.assertEqual(
+            o._subdomain_prefix("example.com.example.com", "example.com"),
+            "example.com",
+        )
+
+    def test_empty_inputs(self):
+        self.assertFalse(o._is_subdomain_of("", "example.com"))
+        self.assertFalse(o._is_subdomain_of("a.example.com", ""))
+        self.assertEqual(o._subdomain_prefix("", "example.com"), "")
+
+
+class EntryHostnamesTest(unittest.TestCase):
+    """Feed entries arrive in several shapes (issue #64)."""
+
+    def test_bare_string_entry(self):
+        # jldc.me and sonar.omnisint.io return plain JSON string arrays.
+        # These previously hit entry.get() and raised AttributeError.
+        self.assertEqual(o._entry_hostnames("a.example.com"), ["a.example.com"])
+
+    def test_multiline_name_value_is_split(self):
+        # crt.sh packs several names into one newline-separated field.
+        self.assertEqual(
+            o._entry_hostnames({"name_value": "example.com\nwww.example.com\n"}),
+            ["example.com", "www.example.com"],
+        )
+
+    def test_alternate_object_keys(self):
+        for key in ("name_value", "subdomain", "hostname", "domain"):
+            with self.subTest(key=key):
+                self.assertEqual(
+                    o._entry_hostnames({key: "a.example.com"}), ["a.example.com"]
+                )
+
+    def test_unusable_entries_yield_nothing(self):
+        for entry in (None, 42, [], {}, {"hostname": None}, {"hostname": 7}):
+            with self.subTest(entry=entry):
+                self.assertEqual(o._entry_hostnames(entry), [])
+
+
+class ParsePassiveTest(unittest.TestCase):
+    """SubdomainEnumerator._parse_passive returns in-scope prefixes (#64)."""
+
+    def setUp(self):
+        self.scanner = o.SubdomainEnumerator("example.com")
+
+    def _parse(self, payload):
+        return sorted(set(self.scanner._parse_passive(json.dumps(payload))))
+
+    def test_drops_lookalikes(self):
+        self.assertEqual(
+            self._parse([
+                {"hostname": "example.com.evil.net"},
+                {"hostname": "notexample.com"},
+                {"hostname": "evil-example.com"},
+            ]),
+            [],
+        )
+
+    def test_crtsh_multiline_entry(self):
+        # Previously str.replace mangled this into junk prefixes.
+        self.assertEqual(
+            self._parse([{"name_value": "example.com\nwww.example.com\n*.api.example.com"}]),
+            ["api", "www"],
+        )
+
+    def test_bare_string_array(self):
+        self.assertEqual(
+            self._parse(["a.example.com", "b.example.com", "example.com.evil.net"]),
+            ["a", "b"],
+        )
+
+    def test_dict_keys_with_objects_and_strings(self):
+        self.assertEqual(
+            self._parse({"subdomains": [{"hostname": "mail.example.com"}, "cdn.example.com"]}),
+            ["cdn", "mail"],
+        )
+        self.assertEqual(
+            self._parse({"passive_dns": [{"hostname": "x.example.com"}]}), ["x"]
+        )
+
+    def test_apex_yields_no_prefix(self):
+        # An empty prefix would have been resolved as ".example.com".
+        self.assertEqual(self._parse([{"hostname": "example.com"}]), [])
+
+    def test_non_list_dict_values_are_ignored(self):
+        self.assertEqual(self._parse({"subdomains": "a.example.com"}), [])
+
+    def test_malformed_json_uses_regex_fallback(self):
+        out = self.scanner._parse_passive("junk a.example.com junk b.example.com")
+        self.assertEqual(sorted(set(out)), ["a", "b"])
+
+
+class ParseCtLabelBoundaryTest(unittest.TestCase):
+    """SSLCertificateScanner._parse_ct returns in-scope FQDNs (#64)."""
+
+    def setUp(self):
+        self.scanner = o.SSLCertificateScanner("example.com")
+
+    def _parse(self, payload):
+        return sorted(set(self.scanner._parse_ct(json.dumps(payload))))
+
+    def test_drops_lookalikes_keeps_real_names(self):
+        self.assertEqual(
+            self._parse([{
+                "name_value": "a.example.com\nexample.com.evil.net\n"
+                              "*.b.example.com\nNOTexample.com"
+            }]),
+            ["a.example.com", "b.example.com"],
+        )
+
+    def test_certspotter_dns_names_key(self):
+        self.assertEqual(
+            self._parse([{"dns_names": ["q.example.com", "evil-example.com", "example.com"]}]),
+            ["example.com", "q.example.com"],
+        )
+
+    def test_returns_fqdns_not_prefixes(self):
+        # _parse_ct feeds _resolve_hostname directly, so it must stay fully
+        # qualified - unlike _parse_passive, which returns bare prefixes.
+        for name in self._parse([{"name_value": "a.example.com"}]):
+            self.assertTrue(name.endswith(".example.com"))
+
+
+class ResolveQualificationTest(unittest.TestCase):
+    """SubdomainEnumerator._resolve qualifies names label-wise (#64)."""
+
+    def test_lookalike_is_not_treated_as_already_qualified(self):
+        scanner = o.SubdomainEnumerator("example.com")
+        seen = []
+
+        def fake_gethostbyname(host):
+            seen.append(host)
+            raise o.socket.gaierror("no")
+
+        with mock.patch.object(o.socket, "gethostbyname", fake_gethostbyname):
+            scanner._resolve("www")
+            scanner._resolve("a.example.com")
+            scanner._resolve("notexample.com")
+
+        # "notexample.com" must not be probed as-is: bare endswith accepted it.
+        self.assertIn("www.example.com", seen)
+        self.assertIn("a.example.com", seen)
+        self.assertNotIn("notexample.com", seen)

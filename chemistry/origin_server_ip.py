@@ -307,6 +307,62 @@ def _normalize_dns_name(value: str) -> str:
     return value.strip().rstrip(".").lower()
 
 
+def _is_subdomain_of(hostname: str, domain: str) -> bool:
+    """True when hostname is domain itself or a label-wise subdomain of it.
+
+    Plain containment ("domain in hostname") and bare endswith both accept
+    attacker-registrable lookalikes: "example.com.evil.net", "notexample.com"
+    and "example.community" all contain or end with "example.com" while
+    belonging to someone else.
+    """
+    host = _normalize_dns_name(hostname).removeprefix("*.")
+    dom = _normalize_dns_name(domain)
+    if not host or not dom:
+        return False
+    return host == dom or host.endswith("." + dom)
+
+
+def _subdomain_prefix(hostname: str, domain: str) -> str:
+    """Return the labels of hostname below domain, or "" if there are none.
+
+    "" is returned both for the apex and for anything outside the domain, so
+    callers can treat a falsy result as "nothing to enumerate". Slicing by
+    length rather than str.replace matters: replace is unanchored and global,
+    so it mangled names that merely contained the domain.
+    """
+    host = _normalize_dns_name(hostname).removeprefix("*.")
+    dom = _normalize_dns_name(domain)
+    if not _is_subdomain_of(host, dom) or host == dom:
+        return ""
+    return host[: -(len(dom) + 1)]
+
+
+def _entry_hostnames(entry: Any) -> list[str]:
+    """Extract candidate hostnames from one enumeration feed entry.
+
+    The feeds disagree on shape. Most return objects, but jldc.me and
+    sonar.omnisint.io return bare JSON strings, and crt.sh packs several
+    names into a single newline-separated "name_value". Previously a bare
+    string reached entry.get() and raised AttributeError, which the caller
+    caught by abandoning the whole response for its regex fallback.
+    """
+    if isinstance(entry, str):
+        raw: Any = entry
+    elif isinstance(entry, Mapping):
+        raw = (
+            entry.get("name_value")
+            or entry.get("subdomain")
+            or entry.get("hostname")
+            or entry.get("domain")
+            or ""
+        )
+    else:
+        return []
+    if not isinstance(raw, str):
+        return []
+    return [line for line in (part.strip() for part in raw.splitlines()) if line]
+
+
 def _san_covers_domain(san_value: str, domain: str) -> bool:
     """Report whether a DNS SAN entry covers ``domain``.
 
@@ -579,9 +635,8 @@ class SSLCertificateScanner:
                     if isinstance(names, str):
                         names = names.splitlines()
                     for n in names:
-                        n = n.strip().removeprefix("*.")
-                        if self.domain in n:
-                            subs.append(n)
+                        if _is_subdomain_of(n, self.domain):
+                            subs.append(_normalize_dns_name(n).removeprefix("*."))
         except Exception:
             subs.extend(re.findall(rf"([a-zA-Z0-9_\-\.]+\.{re.escape(self.domain)})", response))
         return list(set(subs))
@@ -661,7 +716,9 @@ class SubdomainEnumerator:
         self.domain = domain
 
     def _resolve(self, subdomain: str) -> Optional[OriginResult]:
-        fqdn = f"{subdomain}.{self.domain}" if not subdomain.endswith(self.domain) else subdomain
+        # endswith() here accepted "notexample.com" as already-qualified and
+        # resolved it untouched, sending a probe outside the target domain.
+        fqdn = subdomain if _is_subdomain_of(subdomain, self.domain) else f"{subdomain}.{self.domain}"
         try:
             ip = socket.gethostbyname(fqdn)
             is_waf, _ = _is_waf_ip(ip)
@@ -680,22 +737,19 @@ class SubdomainEnumerator:
         subs: list[str] = []
         try:
             data = json.loads(response)
+            entries: list[Any] = []
             if isinstance(data, list):
-                for entry in data:
-                    name = (entry.get("name_value") or entry.get("subdomain")
-                            or entry.get("hostname") or "")
-                    if isinstance(name, str) and self.domain in name:
-                        clean  = name.strip().removeprefix("*.")
-                        prefix = clean.replace(f".{self.domain}", "").replace(self.domain, "")
-                        if prefix:
-                            subs.append(prefix)
+                entries = list(data)
             elif isinstance(data, dict):
                 for key in ("subdomains", "passive_dns", "data"):
-                    for entry in data.get(key, []):
-                        hostname = (entry.get("hostname") or entry.get("domain") or
-                                    (entry if isinstance(entry, str) else ""))
-                        if self.domain in hostname:
-                            subs.append(hostname.replace(f".{self.domain}", ""))
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        entries.extend(value)
+            for entry in entries:
+                for name in _entry_hostnames(entry):
+                    prefix = _subdomain_prefix(name, self.domain)
+                    if prefix:
+                        subs.append(prefix)
         except Exception:
             subs.extend(re.findall(rf"([a-zA-Z0-9_\-]+)\.{re.escape(self.domain)}", response))
         return subs
