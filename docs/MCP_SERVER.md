@@ -170,6 +170,77 @@ listeners bound.
 A session whose listener has died is reaped, so it does not keep occupying a
 slot against the cap.
 
+## The bypass loop
+
+`proxy_get_records` observes traffic but cannot originate it, so probing a
+WAF meant driving an external HTTP client through the proxy. `request_send`
+closes that loop:
+
+```
+request_send  target=app.example  path="/search?q=' OR '1'='1"
+  -> status_code 403, record.blocked true
+
+request_send  target=app.example  method=POST  body="id=1 OR 1=1"
+  -> status_code 200, record.passed true
+```
+
+The request goes **through the session's proxy listener**, not straight out,
+so it traverses the full interception path and is scored and recorded exactly
+like external traffic. `record` therefore has the same shape as a
+`proxy_get_records` entry.
+
+A `403` is a **verdict, not a failure**: it arrives as a scored record with
+`transport_error: null`. Redirects are surfaced rather than followed, since
+some deployments answer a block with a redirect to a challenge page.
+
+### Payload encoding
+
+Payloads routinely contain spaces, quotes and angle brackets — exactly what
+WAF rules match on — and an unencoded space makes a request unsendable rather
+than blocked. `path` is percent-encoded for the request line, idempotently, so
+already-escaped input survives. Traversal payloads such as
+`/../../etc/passwd` are sent verbatim rather than normalised away, since
+normalising would silently defeat the test. Send a literal percent as `%25`.
+
+`path` must be a path, not an absolute URL — the host comes from `target` so
+it can be scope-checked.
+
+### `request_replay`
+
+Replays a captured request with optional overrides, returning both the
+original and the new record so verdicts can be compared:
+
+```
+request_replay  record_index=3  path="/login"
+  -> original.blocked true, record.blocked false
+```
+
+`record_index` defaults to `-1`, the most recent. Hop-by-hop and length
+headers (`Content-Length`, `Transfer-Encoding`, `Connection`, `Host`) are not
+copied from the capture, because the client recomputes them and copying
+produces malformed traffic. The origin is rebuilt from the record's host,
+port **and** scheme, so a replay reaches the port it was captured on.
+
+**The replayed host is re-checked against the current scope.** A record
+captured before the scope was narrowed is not replayable outside it.
+
+### `technique_list`
+
+Enumerates the traffic-shaping techniques this build implements, with the
+rate limit. These are **transport-layer** only — `tcp_fp`, `tls_fp`,
+`ip_rotation`, `h2` — the names the interceptor records in
+`technique_applied`. There is no payload-mutation engine in this build, so no
+such technique names are offered; compose payload variants in the
+`request_send` path or body and read the verdict back.
+
+### Rate limit
+
+`request_send` and `request_replay` share a budget of **30 requests per 60
+seconds, per proxy session**, so a model looping on payload variants cannot
+mount a flood against an in-scope host by accident. Each response reports
+`requests_remaining_in_window`; exceeding it is an error naming the retry
+delay. Concurrent sessions have independent budgets.
+
 ## Long-running hunts
 
 `origin_hunt` drives ten scanners with a 90s default timeout each, so a full
