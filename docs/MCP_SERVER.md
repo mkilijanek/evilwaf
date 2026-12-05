@@ -51,11 +51,29 @@ Hostnames are compared case-insensitively with the trailing dot stripped.
 Bare IPv6 literals are recognised before URL parsing, so `fd00::1` is not
 silently truncated to `fd00`.
 
+## Installing
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.lock   # pinned, reproducible
+.venv/bin/pip install .                      # provides the console scripts
+```
+
+`requirements.lock` stays the reproducible dependency path; installing the
+project itself adds the `evilwaf` and `evilwaf-mcp` entry points. Install the
+lockfile first, so the pinned versions win over the looser ranges in
+`requirements.in`.
+
 ## Running
 
 ```bash
-EVILWAF_MCP_ALLOWED_TARGETS=app.example.com \
-  python3 -m core.mcp_server
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com evilwaf-mcp
+```
+
+Without installing, the module form works from a clone:
+
+```bash
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m core.mcp_server
 ```
 
 The server reads newline-delimited JSON-RPC 2.0 on stdin and writes responses
@@ -64,11 +82,28 @@ stderr so the condition is visible in client logs.
 
 ### Claude Code / MCP client registration
 
+Installed, which needs no `cwd` and no `PYTHONPATH`:
+
 ```json
 {
   "mcpServers": {
     "evilwaf": {
-      "command": "python3",
+      "command": "/path/to/.venv/bin/evilwaf-mcp",
+      "env": {
+        "EVILWAF_MCP_ALLOWED_TARGETS": "app.example.com,*.staging.example.com"
+      }
+    }
+  }
+}
+```
+
+From a clone, without installing:
+
+```json
+{
+  "mcpServers": {
+    "evilwaf": {
+      "command": "/path/to/.venv/bin/python3",
       "args": ["-m", "core.mcp_server"],
       "cwd": "/path/to/evilwaf",
       "env": {
@@ -79,9 +114,22 @@ stderr so the condition is visible in client logs.
 }
 ```
 
-Run it from a virtualenv that has `requirements.lock` installed; the proxy,
-detector and recon tools import the project's runtime dependencies lazily on
-first use.
+Point `command` at the virtualenv's interpreter or script rather than a bare
+`python3`, so the server gets the environment its dependencies are installed
+in. The proxy, detector and recon tools import those lazily on first use.
+
+### Packaging note: top-level package names
+
+The distribution installs `core` and `chemistry` as **bare top-level
+packages**, because that is how they are laid out in the repository. Both are
+generic enough to collide with another distribution that ships the same name,
+so this project is deliberately **not published to any index** as it stands.
+
+Installing it into a dedicated virtualenv, as above, is safe and supported —
+the collision only matters in a shared environment. Moving the modules under
+an `evilwaf.` namespace is the prerequisite for publishing; it touches every
+import in the codebase and every test, so it is tracked separately rather
+than folded into the packaging change.
 
 ## Tools
 
