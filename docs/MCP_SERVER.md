@@ -170,6 +170,67 @@ listeners bound.
 A session whose listener has died is reaped, so it does not keep occupying a
 slot against the cap.
 
+## Transports
+
+### stdio (default)
+
+Unchanged, and still the default. A client launches the server as a
+subprocess and speaks newline-delimited JSON-RPC over the pipes.
+
+```
+python3 -m core.mcp_server
+```
+
+### Streamable HTTP
+
+For a networked client, or one shared between clients:
+
+```
+python3 -m core.mcp_server --transport http --host 127.0.0.1 --port 8765
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/mcp` | One JSON-RPC request, one JSON response. A notification returns `202` with no body. |
+| `GET` | `/mcp` | SSE stream of server-initiated notifications, including `origin_hunt` progress. Requires `Accept: text/event-stream`. |
+| `DELETE` | `/mcp` | Close every proxy session. |
+
+`EvilWAFMCPServer.handle_message` is reused unchanged — it was already
+transport-free — so the tool, resource and prompt surface is identical on
+both transports.
+
+### Security
+
+**An HTTP-reachable EvilWAF is an HTTP-reachable scanner.** The listener is
+closed by default in three independent ways:
+
+1. **Loopback only.** A non-loopback bind is refused outright; `--allow-remote`
+   is required and never implied. Binding one logs a warning naming the risk.
+2. **Bearer token always.** Every request on every method needs
+   `Authorization: Bearer <token>`, compared in constant time. The token comes
+   from `--token` or `EVILWAF_MCP_TOKEN`, and is generated if neither is set.
+   It is printed to **stderr**, never stdout — stdout is a protocol stream for
+   the stdio transport.
+3. **Origin validation.** With no `--allowed-origin` set, only loopback origins
+   are accepted, which is what blocks a page on another site from driving the
+   scanner through a loopback port it is permitted to reach. Setting any
+   `--allowed-origin` replaces that default rather than adding to it.
+
+The `core/mcp_scope.py` allowlist still applies per call and is **not
+reachable from the wire**: no request can widen it.
+
+```
+$ python3 -m core.mcp_server --transport http --host 0.0.0.0
+evilwaf-mcp: refusing to bind '0.0.0.0': an HTTP-reachable EvilWAF is an
+HTTP-reachable scanner. Pass --allow-remote to override, and only behind
+your own authentication.
+$ echo $?
+2
+```
+
+There is no TLS here. Run it behind a reverse proxy that terminates TLS if it
+must be reachable off the host, and treat the token as a credential.
+
 ## The bypass loop
 
 `proxy_get_records` observes traffic but cannot originate it, so probing a

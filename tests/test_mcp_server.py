@@ -886,7 +886,7 @@ class MainTest(unittest.TestCase):
             mock.patch.object(ms.sys, "stderr", stderr),
             mock.patch.object(ms, "serve", return_value=0),
         ):
-            self.assertEqual(ms.main(), 0)
+            self.assertEqual(ms.main([]), 0)
         self.assertEqual(stderr.getvalue(), "")
 
     def test_main_reports_unreadable_scope_file(self):
@@ -899,7 +899,7 @@ class MainTest(unittest.TestCase):
             ),
             mock.patch.object(ms.sys, "stderr", stderr),
         ):
-            self.assertEqual(ms.main(), 2)
+            self.assertEqual(ms.main([]), 2)
         self.assertIn("cannot read scope file", stderr.getvalue())
 
 
