@@ -78,6 +78,53 @@ class ProxySession:
         }
 
 
+MAX_HUNTS = 4
+
+
+class HuntRun:
+    """One origin hunt running in a background thread.
+
+    A hunt drives ten scanners with a 90s default timeout each, so the
+    synchronous call can outlast a client's tool timeout. This lets the hunt
+    outlive the call that started it and be polled instead.
+    """
+
+    __slots__ = (
+        "hunt_id",
+        "target",
+        "target_host",
+        "hunter",
+        "thread",
+        "started_at",
+        "finished_at",
+        "report",
+        "error",
+        "limit",
+        "progress",
+    )
+
+    def __init__(self, hunt_id: str, target: str, target_host: str, limit: int) -> None:
+        self.hunt_id = hunt_id
+        self.target = target
+        self.target_host = target_host
+        self.limit = limit
+        self.hunter: Any = None
+        self.thread: Optional[threading.Thread] = None
+        self.started_at = time.time()
+        self.finished_at: Optional[float] = None
+        self.report: Any = None
+        self.error: Optional[str] = None
+        self.progress: List[Dict[str, Any]] = []
+
+    @property
+    def state(self) -> str:
+        if self.error is not None:
+            return "failed"
+        if self.finished_at is not None:
+            return "complete"
+        return "running"
+
+
 class ToolError(Exception):
     """A tool failed in a way the model should see and can act on."""
 
@@ -155,11 +202,15 @@ class EvilWAFMCPServer:
         self,
         scope: Optional[TargetScope] = None,
         interceptor_factory: Optional[Callable[..., Any]] = None,
+        notification_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self._scope = scope if scope is not None else TargetScope()
         self._interceptor_factory = interceptor_factory
         self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
         self._session_seq = 0
+        self._hunts: "OrderedDict[str, HuntRun]" = OrderedDict()
+        self._hunt_seq = 0
+        self._notification_sink = notification_sink
         self._lock = threading.Lock()
         self._initialized = False
 
@@ -621,6 +672,36 @@ class EvilWAFMCPServer:
             "description": "Target URL, hostname or host:port. Must be inside the "
             "operator-configured authorization scope.",
         }
+        hunt_props = {
+            "verify": {
+                "type": "boolean",
+                "description": "Probe candidates to confirm they serve the "
+                "target (default true).",
+            },
+            "enrich": {
+                "type": "boolean",
+                "description": "Annotate candidates with ASN/org/country "
+                "(default true).",
+            },
+            "scanner_concurrency": {
+                "type": "integer",
+                "description": "Scanners to run in parallel (default 4).",
+                "minimum": 1,
+                "maximum": 16,
+            },
+            "scanner_timeout": {
+                "type": "number",
+                "description": "Per-scanner timeout in seconds (default 90).",
+                "minimum": 5,
+                "maximum": 600,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum candidates to return (default 10).",
+                "minimum": 1,
+                "maximum": 100,
+            },
+        }
         session_prop = {
             "type": "string",
             "description": "Which proxy session to act on, from proxy_start or "
@@ -846,41 +927,58 @@ class EvilWAFMCPServer:
                 "and active scanners (DNS history, CT logs, subdomain enumeration, "
                 "DNS misconfiguration, cloud and code leaks, header and favicon "
                 "probes, ASN ranges) and ranking candidates by confidence. This "
-                "fans out many outbound requests and can take over a minute.",
+                "fans out many outbound requests and can take over a minute. "
+                "Emits notifications/progress per scanner. Set deadline to cap "
+                "the run and get partial results instead of nothing; or use "
+                "origin_hunt_start if your client's tool timeout is short.",
                 {
                     "target": target_prop,
-                    "verify": {
-                        "type": "boolean",
-                        "description": "Probe candidates to confirm they serve the "
-                        "target (default true).",
-                    },
-                    "enrich": {
-                        "type": "boolean",
-                        "description": "Annotate candidates with ASN/org/country "
-                        "(default true).",
-                    },
-                    "scanner_concurrency": {
-                        "type": "integer",
-                        "description": "Scanners to run in parallel (default 4).",
-                        "minimum": 1,
-                        "maximum": 16,
-                    },
-                    "scanner_timeout": {
+                    **hunt_props,
+                    "deadline": {
                         "type": "number",
-                        "description": "Per-scanner timeout in seconds (default 90).",
-                        "minimum": 5,
-                        "maximum": 600,
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum candidates to return (default 10).",
-                        "minimum": 1,
-                        "maximum": 100,
+                        "description": "Overall seconds to allow. On expiry the "
+                        "candidates found so far are returned with "
+                        "partial=true rather than raising. 0 (default) "
+                        "waits for every scanner.",
+                        "minimum": 0,
+                        "maximum": 3600,
                     },
                 },
                 ["target"],
                 self._tool_origin_hunt,
                 open_world=True,
+            ),
+            tool(
+                "origin_hunt_start",
+                "Start an origin hunt in the background and return a hunt_id "
+                "immediately, for clients whose tool timeout is shorter than a "
+                "full run. Poll origin_hunt_status for candidates found so far.",
+                {"target": target_prop, **hunt_props},
+                ["target"],
+                self._tool_origin_hunt_start,
+                read_only=False,
+                open_world=True,
+            ),
+            tool(
+                "origin_hunt_status",
+                "Report a background hunt's state, which scanners have settled "
+                "and the candidates correlated so far. Results are marked "
+                "partial=true while the hunt is still running.",
+                {
+                    "hunt_id": {
+                        "type": "string",
+                        "description": "Id returned by origin_hunt_start.",
+                    }
+                },
+                ["hunt_id"],
+                self._tool_origin_hunt_status,
+            ),
+            tool(
+                "origin_hunt_list",
+                "List background hunts with their state and scanner progress.",
+                {},
+                [],
+                self._tool_origin_hunt_list,
             ),
             tool(
                 "rotation_status",
@@ -1238,15 +1336,49 @@ class EvilWAFMCPServer:
             "wafs": names,
         }
 
-    def _tool_origin_hunt(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        target = _str_arg(args, "target")
-        host = self._require_scope(target)
+    def _notify(self, method: str, params: Dict[str, Any]) -> None:
+        """Send a JSON-RPC notification, if the transport offers a sink.
 
-        import asyncio
+        Called from hunt threads as well as the request thread, so the sink
+        must serialize its own writes.
+        """
+        sink = self._notification_sink
+        if sink is None:
+            return
+        try:
+            sink({"jsonrpc": "2.0", "method": method, "params": params})
+        except Exception:
+            # A disconnected client must not abort work already in flight.
+            pass
 
+    def _candidate_payload(self, result: Any) -> Dict[str, Any]:
+        return {
+            "ip": result.ip,
+            "source": result.source,
+            "confidence": result.confidence,
+            "verified": bool(result.verified),
+            "cert_verified": bool(result.cert_verified),
+            "http_verified": bool(result.http_verified),
+            "cross_source_count": int(result.cross_source_count),
+            "waf_vendor": getattr(result.waf_vendor, "value", str(result.waf_vendor)),
+            "asn": result.asn,
+            "org": result.org,
+            "country": result.country,
+            "ports": list(result.ports),
+            "hostnames": list(result.hostnames),
+            "details": dict(result.details),
+        }
+
+    HUNT_CAVEAT = (
+        "Candidate confidence is heuristic. An IP that serves the target's "
+        "content may still be a CDN or shared host, so confirm ownership "
+        "before treating it as the origin."
+    )
+
+    def _make_hunter(self, host: str, args: Dict[str, Any], **extra: Any) -> Any:
         from chemistry.origin_server_ip import OriginServerIPHunter
 
-        hunter = OriginServerIPHunter(
+        return OriginServerIPHunter(
             domain=host,
             verify=_bool_arg(args, "verify", True),
             enrich=_bool_arg(args, "enrich", True),
@@ -1256,37 +1388,20 @@ class EvilWAFMCPServer:
             scanner_timeout=_float_arg(
                 args, "scanner_timeout", 90.0, minimum=5.0, maximum=600.0
             ),
+            **extra,
         )
-        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
-        report = asyncio.run(hunter.hunt())
 
-        candidates = []
-        for result in report.sorted_candidates[:limit]:
-            candidates.append(
-                {
-                    "ip": result.ip,
-                    "source": result.source,
-                    "confidence": result.confidence,
-                    "verified": bool(result.verified),
-                    "cert_verified": bool(result.cert_verified),
-                    "http_verified": bool(result.http_verified),
-                    "cross_source_count": int(result.cross_source_count),
-                    "waf_vendor": getattr(
-                        result.waf_vendor, "value", str(result.waf_vendor)
-                    ),
-                    "asn": result.asn,
-                    "org": result.org,
-                    "country": result.country,
-                    "ports": list(result.ports),
-                    "hostnames": list(result.hostnames),
-                    "details": dict(result.details),
-                }
-            )
-
+    def _hunt_report_payload(
+        self, target: str, host: str, report: Any, limit: int, partial: bool
+    ) -> Dict[str, Any]:
+        candidates = [
+            self._candidate_payload(r) for r in report.sorted_candidates[:limit]
+        ]
         best = report.best_candidate
         return {
             "target": target,
             "target_host": host,
+            "partial": partial,
             "duration_seconds": round(float(report.duration), 3),
             "total_sources_checked": int(report.total_sources_checked),
             "waf_vendor": getattr(report.waf_vendor, "value", str(report.waf_vendor)),
@@ -1297,10 +1412,205 @@ class EvilWAFMCPServer:
             "returned_candidates": len(candidates),
             "best_candidate_ip": best.ip if best else None,
             "candidates": candidates,
-            "caveat": "Candidate confidence is heuristic. An IP that serves the "
-            "target's content may still be a CDN or shared host, so "
-            "confirm ownership before treating it as the origin.",
+            "caveat": self.HUNT_CAVEAT,
         }
+
+    def _tool_origin_hunt_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import asyncio
+
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
+        token = args.get("progressToken")
+
+        with self._lock:
+            self._trim_finished_hunts_unlocked()
+            # The cap limits concurrency - threads and outbound fan-out - so
+            # it counts running hunts only. Finished hunts stay addressable
+            # for their results without blocking new work.
+            running = [r.hunt_id for r in self._hunts.values() if r.state == "running"]
+            if len(running) >= MAX_HUNTS:
+                raise ToolError(
+                    f"hunt cap reached: {MAX_HUNTS} hunts already running "
+                    f"({', '.join(running)}); poll or let one finish before "
+                    "starting another"
+                )
+            self._hunt_seq += 1
+            hunt_id = f"h{self._hunt_seq}"
+            run = HuntRun(hunt_id, target, host, limit)
+            self._hunts[hunt_id] = run
+
+        def on_progress(payload: Dict[str, Any]) -> None:
+            run.progress.append(payload)
+            params: Dict[str, Any] = {
+                "hunt_id": hunt_id,
+                "progress": payload["completed"],
+                "total": payload["total"],
+                "message": (
+                    f"{payload['scanner']}: {payload['outcome']} "
+                    f"({payload['results']} result(s))"
+                ),
+            }
+            if token is not None:
+                params["progressToken"] = token
+            self._notify("notifications/progress", params)
+
+        run.hunter = self._make_hunter(host, args, progress_callback=on_progress)
+
+        def worker() -> None:
+            try:
+                run.report = asyncio.run(run.hunter.hunt())
+            except Exception as exc:  # pragma: no cover - defensive
+                run.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                run.finished_at = time.time()
+
+        run.thread = threading.Thread(
+            target=worker, name=f"evilwaf-hunt-{hunt_id}", daemon=True
+        )
+        run.thread.start()
+
+        return {
+            "hunt_id": hunt_id,
+            "started": True,
+            "target": target,
+            "target_host": host,
+            "scanners_total": run.hunter.scanners_total,
+            "hint": f"Poll origin_hunt_status with hunt_id {hunt_id!r}.",
+        }
+
+    def _trim_finished_hunts_unlocked(self) -> None:
+        """Bound retained finished hunts, oldest first.
+
+        Finished hunts are kept so their results stay readable, but not
+        forever: without a bound, a long-lived server accumulates every
+        report it ever produced.
+        """
+        finished = [r for r in self._hunts.values() if r.state != "running"]
+        for run in finished[: max(0, len(finished) - MAX_HUNTS)]:
+            del self._hunts[run.hunt_id]
+
+    def _tool_origin_hunt_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        hunt_id = _str_arg(args, "hunt_id")
+        run = self._hunts.get(hunt_id)
+        if run is None:
+            known = sorted(self._hunts) or ["none"]
+            raise ToolError(
+                f"unknown hunt_id {hunt_id!r}; known hunts: {', '.join(known)}"
+            )
+
+        done = int(run.hunter.scanners_done)
+        total = int(run.hunter.scanners_total)
+        # The live report accumulates as scanners settle, so a mid-run read
+        # returns real candidates rather than nothing.
+        report = run.report if run.report is not None else run.hunter.live_report
+        payload = self._hunt_report_payload(
+            run.target,
+            run.target_host,
+            report,
+            run.limit,
+            partial=run.state == "running",
+        )
+        payload.update(
+            {
+                "hunt_id": hunt_id,
+                "state": run.state,
+                "scanners_completed": done,
+                "scanners_total": total,
+                "scanners_pending": max(0, total - done),
+                "elapsed_seconds": round(
+                    (run.finished_at or time.time()) - run.started_at, 3
+                ),
+                "progress": list(run.progress),
+            }
+        )
+        if run.error is not None:
+            payload["error"] = run.error
+        return payload
+
+    def _tool_origin_hunt_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        hunts = [
+            {
+                "hunt_id": r.hunt_id,
+                "target": r.target,
+                "state": r.state,
+                "scanners_completed": int(r.hunter.scanners_done),
+                "scanners_total": int(r.hunter.scanners_total),
+                "elapsed_seconds": round(
+                    (r.finished_at or time.time()) - r.started_at, 3
+                ),
+            }
+            for r in self._hunts.values()
+        ]
+        return {
+            "count": len(hunts),
+            "running": sum(1 for h in hunts if h["state"] == "running"),
+            "max_concurrent_hunts": MAX_HUNTS,
+            "max_hunts": MAX_HUNTS,
+            "hunts": hunts,
+        }
+
+    def _tool_origin_hunt(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import asyncio
+
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
+        deadline = _float_arg(args, "deadline", 0.0, minimum=0.0, maximum=3600.0)
+        token = args.get("progressToken")
+
+        progress: List[Dict[str, Any]] = []
+
+        def on_progress(payload: Dict[str, Any]) -> None:
+            progress.append(payload)
+            params: Dict[str, Any] = {
+                "progress": payload["completed"],
+                "total": payload["total"],
+                "message": (
+                    f"{payload['scanner']}: {payload['outcome']} "
+                    f"({payload['results']} result(s))"
+                ),
+            }
+            if token is not None:
+                params["progressToken"] = token
+            self._notify("notifications/progress", params)
+
+        hunter = self._make_hunter(host, args, progress_callback=on_progress)
+
+        partial = False
+        if deadline > 0:
+
+            async def bounded() -> Any:
+                try:
+                    return await asyncio.wait_for(hunter.hunt(), timeout=deadline)
+                except asyncio.TimeoutError:
+                    # Returning what the scanners already correlated beats
+                    # raising and discarding it.
+                    return None
+
+            report = asyncio.run(bounded())
+            if report is None:
+                partial = True
+                report = hunter.live_report
+                report.duration = deadline
+        else:
+            report = asyncio.run(hunter.hunt())
+
+        payload = self._hunt_report_payload(target, host, report, limit, partial)
+        payload.update(
+            {
+                "scanners_completed": int(hunter.scanners_done),
+                "scanners_total": int(hunter.scanners_total),
+                "progress": progress,
+            }
+        )
+        if partial:
+            payload["partial_reason"] = (
+                f"overall deadline of {deadline}s elapsed with "
+                f"{hunter.scanners_done}/{hunter.scanners_total} scanners "
+                "settled; results are what had been correlated by then"
+            )
+        return payload
 
     def _tool_rotation_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
@@ -1416,7 +1726,21 @@ def serve(
     """Run the newline-delimited JSON-RPC stdio loop until EOF."""
     source = stdin if stdin is not None else sys.stdin
     sink = stdout if stdout is not None else sys.stdout
-    srv = server if server is not None else EvilWAFMCPServer(load_scope_from_env())
+
+    # Hunt threads emit progress notifications while the main loop may be
+    # writing a response, so every write to the shared stream is serialized.
+    write_lock = threading.Lock()
+
+    def emit(payload: Dict[str, Any]) -> None:
+        with write_lock:
+            _write(sink, payload)
+
+    if server is not None:
+        srv = server
+        if srv._notification_sink is None:
+            srv._notification_sink = emit
+    else:
+        srv = EvilWAFMCPServer(load_scope_from_env(), notification_sink=emit)
 
     for line in source:
         line = line.strip()
@@ -1425,11 +1749,11 @@ def serve(
         try:
             message = json.loads(line)
         except json.JSONDecodeError as exc:
-            _write(sink, _error_response(None, PARSE_ERROR, f"invalid JSON: {exc}"))
+            emit(_error_response(None, PARSE_ERROR, f"invalid JSON: {exc}"))
             continue
         response = srv.handle_message(message)
         if response is not None:
-            _write(sink, response)
+            emit(response)
     # The client has gone. Without this, every proxy started in the session
     # keeps its listener bound for the lifetime of the process.
     srv.close()

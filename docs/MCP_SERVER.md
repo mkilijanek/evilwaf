@@ -170,6 +170,55 @@ listeners bound.
 A session whose listener has died is reaped, so it does not keep occupying a
 slot against the cap.
 
+## Long-running hunts
+
+`origin_hunt` drives ten scanners with a 90s default timeout each, so a full
+run can outlast a client's tool timeout. Three mechanisms address that; they
+compose, so pick what your client needs.
+
+### Progress notifications
+
+Both hunt entry points emit `notifications/progress` as each scanner settles,
+including the ones that time out or fail — a stalled scanner is exactly what
+you want reported. Pass `progressToken` and it is echoed back per the spec;
+without one, the notification still carries `progress`/`total`.
+
+```
+[1/10] DNSMisconfigurationScanner: ok (0 result(s))
+[2/10] CloudProviderLeakScanner: ok (0 result(s))
+...
+```
+
+### `deadline` — partial results instead of nothing
+
+```
+origin_hunt  target=app.example  deadline=30
+```
+
+On expiry the candidates already correlated are returned with
+`partial: true` and a `partial_reason` naming how many scanners had settled,
+rather than raising and discarding them. `deadline: 0` (the default) waits
+for every scanner, so existing calls are unchanged.
+
+### `origin_hunt_start` — poll instead of blocking
+
+For clients whose tool timeout is shorter than any useful run:
+
+```
+origin_hunt_start   target=app.example        -> hunt_id "h1"
+origin_hunt_status  hunt_id=h1                -> state, progress, candidates so far
+origin_hunt_list                              -> every hunt and its state
+```
+
+`origin_hunt_status` reads the **live** report, which accumulates as scanners
+settle, so a mid-run poll returns real candidates rather than nothing. It is
+marked `partial: true` while `state` is `running`, and `partial: false` once
+`complete`. A hunt that raised reports `state: failed` with the error.
+
+Up to **4 hunts run concurrently**. The cap counts *running* hunts only;
+finished ones stay addressable so their results remain readable, bounded so a
+long-lived server does not accumulate every report it ever produced.
+
 ## Resources
 
 Capture artifacts are exposed as MCP resources, so a client can read them
