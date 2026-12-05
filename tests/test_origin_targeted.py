@@ -28,7 +28,9 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
     async def test_recon_report_merge_fields(self):
         report = o.ReconReport("example.com")
         a = o.OriginResult("8.8.8.8", "s1:a", 0.3)
-        b = o.OriginResult("8.8.8.8", "s2:b", 0.9, verified=True, cert_verified=True, http_verified=True, asn="AS1", org="Org")
+        b = o.OriginResult("8.8.8.8", "s2:b", 0.9,
+                           verification=o.VerificationGrade.CONFIRMED,
+                           cert_verified=True, http_verified=True, asn="AS1", org="Org")
         report.add(a)
         report.add(b)
         self.assertTrue(report.origin_candidates[0].verified)
@@ -661,3 +663,113 @@ class ResolveQualificationTest(unittest.TestCase):
         self.assertIn("www.example.com", seen)
         self.assertIn("a.example.com", seen)
         self.assertNotIn("notexample.com", seen)
+
+
+class VerificationGradeTest(unittest.TestCase):
+    """Graded verification confidence (issue #55)."""
+
+    def test_grade_from_checks(self):
+        G = o.VerificationGrade
+        self.assertIs(G.from_checks(False, False), G.UNVERIFIED)
+        self.assertIs(G.from_checks(False, True), G.CONTENT_MATCH)
+        self.assertIs(G.from_checks(True, False), G.CERT_MATCH)
+        self.assertIs(G.from_checks(True, True), G.CONFIRMED)
+
+    def test_rank_orders_evidence_strength(self):
+        G = o.VerificationGrade
+        self.assertLess(G.UNVERIFIED.rank, G.CONTENT_MATCH.rank)
+        # A certificate is bound to the name; content can be served by any
+        # cache or shared host fronting it.
+        self.assertLess(G.CONTENT_MATCH.rank, G.CERT_MATCH.rank)
+        self.assertLess(G.CERT_MATCH.rank, G.CONFIRMED.rank)
+
+    def test_is_verified_covers_every_positive_grade(self):
+        G = o.VerificationGrade
+        self.assertFalse(G.UNVERIFIED.is_verified)
+        for grade in (G.CONTENT_MATCH, G.CERT_MATCH, G.CONFIRMED):
+            with self.subTest(grade=grade):
+                self.assertTrue(grade.is_verified)
+
+    def test_every_grade_has_a_summary(self):
+        for grade in o.VerificationGrade:
+            with self.subTest(grade=grade):
+                self.assertTrue(grade.summary)
+
+    def test_verified_is_derived_and_cannot_drift(self):
+        r = o.OriginResult("1.2.3.4", "s", 0.5)
+        self.assertFalse(r.verified)
+        r.record_verification(cert_ok=False, http_ok=True)
+        self.assertTrue(r.verified)
+        self.assertIs(r.verification, o.VerificationGrade.CONTENT_MATCH)
+        self.assertFalse(r.cert_verified)
+        self.assertTrue(r.http_verified)
+        # The old code assigned verified/cert_verified/http_verified as three
+        # separate statements, so they could disagree. Now there is one source.
+        self.assertIs(r.verified, r.verification.is_verified)
+
+    def test_record_verification_returns_the_grade(self):
+        r = o.OriginResult("1.2.3.4", "s", 0.5)
+        self.assertIs(
+            r.record_verification(True, True), o.VerificationGrade.CONFIRMED
+        )
+
+
+class CdnFrontedCandidateTest(unittest.TestCase):
+    """A content match alone must not read as a confirmed origin (#55)."""
+
+    def test_content_match_is_not_confirmed(self):
+        # The scenario the upstream patch reacted to: an IP serves the
+        # target's content but is a CDN node, shared host or cache. It keeps
+        # its signal, but must not claim certificate evidence.
+        cdn = o.OriginResult("1.2.3.4", "subdomain_enum:x", 0.6)
+        cdn.record_verification(cert_ok=False, http_ok=True)
+        self.assertIs(cdn.verification, o.VerificationGrade.CONTENT_MATCH)
+        self.assertIsNot(cdn.verification, o.VerificationGrade.CONFIRMED)
+        self.assertTrue(cdn.verified)
+
+    def test_best_candidate_prefers_stronger_evidence_over_confidence(self):
+        # The old pool filter treated every verified candidate alike, so a
+        # high-confidence content match outranked a certificate match.
+        report = o.ReconReport("example.com")
+        content = o.OriginResult("1.1.1.1", "s:a", 0.95)
+        content.record_verification(cert_ok=False, http_ok=True)
+        cert = o.OriginResult("2.2.2.2", "s:b", 0.60)
+        cert.record_verification(cert_ok=True, http_ok=False)
+        report.add(content)
+        report.add(cert)
+        self.assertEqual(report.best_candidate.ip, "2.2.2.2")
+
+    def test_unverified_never_outranks_verified(self):
+        report = o.ReconReport("example.com")
+        unver = o.OriginResult("1.1.1.1", "s:a", 0.99)
+        weak = o.OriginResult("2.2.2.2", "s:b", 0.10)
+        weak.record_verification(cert_ok=False, http_ok=True)
+        report.add(unver)
+        report.add(weak)
+        self.assertEqual(report.best_candidate.ip, "2.2.2.2")
+
+    def test_sorted_candidates_ranks_on_evidence_first(self):
+        report = o.ReconReport("example.com")
+        confirmed = o.OriginResult("3.3.3.3", "s:c", 0.20)
+        confirmed.record_verification(cert_ok=True, http_ok=True)
+        loud = o.OriginResult("1.1.1.1", "s:a", 0.99)
+        report.add(loud)
+        report.add(confirmed)
+        self.assertEqual(
+            [r.ip for r in report.sorted_candidates], ["3.3.3.3", "1.1.1.1"]
+        )
+
+    def test_merging_duplicates_upgrades_the_grade_consistently(self):
+        report = o.ReconReport("example.com")
+        first = o.OriginResult("9.9.9.9", "s:a", 0.5)
+        first.record_verification(cert_ok=False, http_ok=True)
+        second = o.OriginResult("9.9.9.9", "s:b", 0.7)
+        second.record_verification(cert_ok=True, http_ok=False)
+        report.add(first)
+        report.add(second)
+        merged = report.origin_candidates[0]
+        # Both checks now hold, so the merged grade must be CONFIRMED rather
+        # than whichever arrived last.
+        self.assertTrue(merged.cert_verified)
+        self.assertTrue(merged.http_verified)
+        self.assertIs(merged.verification, o.VerificationGrade.CONFIRMED)
