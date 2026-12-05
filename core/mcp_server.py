@@ -22,7 +22,9 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import traceback
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
@@ -38,6 +40,42 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+
+
+MAX_SESSIONS = 4
+
+
+class ProxySession:
+    """One running proxy, addressable by id.
+
+    Sessions are capped so a model driving the server cannot exhaust ports or
+    file descriptors by looping on proxy_start.
+    """
+
+    __slots__ = ("session_id", "interceptor", "target", "target_host", "started_at")
+
+    def __init__(
+        self,
+        session_id: str,
+        interceptor: Any,
+        target: str,
+        target_host: str,
+    ) -> None:
+        self.session_id = session_id
+        self.interceptor = interceptor
+        self.target = target
+        self.target_host = target_host
+        self.started_at = time.time()
+
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "target": self.target,
+            "target_host": self.target_host,
+            "listen_address": self.interceptor.get_listen_address(),
+            "running": bool(self.interceptor.is_running()),
+            "uptime_seconds": round(time.time() - self.started_at, 3),
+        }
 
 
 class ToolError(Exception):
@@ -120,8 +158,8 @@ class EvilWAFMCPServer:
     ):
         self._scope = scope if scope is not None else TargetScope()
         self._interceptor_factory = interceptor_factory
-        self._interceptor: Optional[Any] = None
-        self._interceptor_target: Optional[str] = None
+        self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
+        self._session_seq = 0
         self._lock = threading.Lock()
         self._initialized = False
 
@@ -271,12 +309,17 @@ class EvilWAFMCPServer:
                 "mimeType": "application/json",
             }
         ]
-        interceptor = self._interceptor
-        if interceptor is not None:
+        single = len(self._sessions) == 1
+        for session in self._sessions.values():
+            # With one session the short URIs are unambiguous and match the
+            # single-session docs. With several, every URI names its session so
+            # a listed URI is never ambiguous.
+            prefix = "" if single else f"sessions/{session.session_id}/"
+            suffix = "" if single else f" [{session.session_id}]"
             resources.append(
                 {
-                    "uri": self.CA_URI,
-                    "name": "MITM CA certificate",
+                    "uri": f"evilwaf://{prefix}ca/certificate",
+                    "name": f"MITM CA certificate{suffix}",
                     "description": (
                         "PEM for the generated CA. Trust it in the client "
                         "under test so HTTPS interception does not fail "
@@ -285,11 +328,11 @@ class EvilWAFMCPServer:
                     "mimeType": "application/x-pem-file",
                 }
             )
-            for index in range(len(interceptor.get_records())):
+            for index in range(len(session.interceptor.get_records())):
                 resources.append(
                     {
-                        "uri": f"{self.RECORD_URI_PREFIX}{index}",
-                        "name": f"Captured record {index}",
+                        "uri": f"evilwaf://{prefix}records/{index}",
+                        "name": f"Captured record {index}{suffix}",
                         "description": (
                             "One request/response pair with its pass or block "
                             "verdict."
@@ -328,8 +371,8 @@ class EvilWAFMCPServer:
     def _resource_scope(self) -> Tuple[str, str]:
         return "application/json", _dumps(self._tool_scope_describe({}))
 
-    def _resource_ca(self) -> Tuple[str, str]:
-        interceptor = self._active_interceptor()
+    def _resource_ca(self, args: Dict[str, Any]) -> Tuple[str, str]:
+        interceptor = self._active_interceptor(args)
         paths = dict(interceptor.export_ca_certificates(None) or {})
         pem_path = (
             paths.get("ca_cert")
@@ -349,14 +392,14 @@ class EvilWAFMCPServer:
         except OSError as exc:
             raise ToolError(f"cannot read CA certificate {pem_path}: {exc}") from exc
 
-    def _resource_record(self, raw_index: str) -> Tuple[str, str]:
+    def _resource_record(self, raw_index: str, args: Dict[str, Any]) -> Tuple[str, str]:
         try:
             index = int(raw_index)
         except ValueError:
             raise ToolError(
                 f"record index must be an integer, got {raw_index!r}"
             ) from None
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         records = interceptor.get_records()
         if index < 0 or index >= len(records):
             raise ToolError(
@@ -366,7 +409,7 @@ class EvilWAFMCPServer:
         self._require_recorded_host(payload)
         return "application/json", _dumps(payload)
 
-    def _resource_spool(self, raw_limit: str) -> Tuple[str, str]:
+    def _resource_spool(self, raw_limit: str, args: Dict[str, Any]) -> Tuple[str, str]:
         try:
             limit = int(raw_limit)
         except ValueError:
@@ -375,7 +418,7 @@ class EvilWAFMCPServer:
             ) from None
         if limit < 1 or limit > 500:
             raise ToolError("spool limit must be between 1 and 500")
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         rows = list(interceptor.get_spooled_records(limit=limit) or [])
         for row in rows:
             self._require_recorded_host(row)
@@ -394,6 +437,25 @@ class EvilWAFMCPServer:
             return
         self._require_scope(host)
 
+    SESSION_URI_PREFIX = "evilwaf://sessions/"
+
+    @staticmethod
+    def _split_session_uri(uri: str) -> Tuple[Dict[str, Any], str]:
+        """Peel the sessions/{id}/ segment off a resource URI.
+
+        Returns resolver args plus the remaining path, so the qualified and
+        unqualified forms share one implementation.
+        """
+        rest = uri[len(EvilWAFMCPServer.SESSION_URI_PREFIX) :]
+        session_id, _, tail = rest.partition("/")
+        if not session_id or not tail:
+            raise ToolError(
+                "session resource uri must look like "
+                f"{EvilWAFMCPServer.SESSION_URI_PREFIX}<id>/records/<index>, "
+                f"got {uri!r}"
+            )
+        return {"session_id": session_id}, tail
+
     def _handle_resources_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
         uri = params.get("uri")
         if not isinstance(uri, str) or not uri:
@@ -401,12 +463,21 @@ class EvilWAFMCPServer:
 
         if uri == self.SCOPE_URI:
             mime, text = self._resource_scope()
-        elif uri == self.CA_URI:
-            mime, text = self._resource_ca()
-        elif uri.startswith(self.RECORD_URI_PREFIX):
-            mime, text = self._resource_record(uri[len(self.RECORD_URI_PREFIX) :])
-        elif uri.startswith(self.SPOOL_URI_PREFIX):
-            mime, text = self._resource_spool(uri[len(self.SPOOL_URI_PREFIX) :])
+            return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
+
+        if uri.startswith(self.SESSION_URI_PREFIX):
+            args, path = self._split_session_uri(uri)
+        elif uri.startswith("evilwaf://"):
+            args, path = {}, uri[len("evilwaf://") :]
+        else:
+            raise ToolError(f"unknown resource uri {uri!r}")
+
+        if path == "ca/certificate":
+            mime, text = self._resource_ca(args)
+        elif path.startswith("records/"):
+            mime, text = self._resource_record(path[len("records/") :], args)
+        elif path.startswith("spool/"):
+            mime, text = self._resource_spool(path[len("spool/") :], args)
         else:
             raise ToolError(f"unknown resource uri {uri!r}")
 
@@ -550,6 +621,13 @@ class EvilWAFMCPServer:
             "description": "Target URL, hostname or host:port. Must be inside the "
             "operator-configured authorization scope.",
         }
+        session_prop = {
+            "type": "string",
+            "description": "Which proxy session to act on, from proxy_start or "
+            "proxy_list_sessions. Optional while exactly one session is open; "
+            "required once several are, so an ambiguous call fails instead of "
+            "picking one.",
+        }
 
         def tool(
             name: str,
@@ -597,7 +675,9 @@ class EvilWAFMCPServer:
                 "proxy_start",
                 "Start the intercepting proxy in the background and return its "
                 "listen address. Tools that support --proxy can then be pointed "
-                "at it. Only one proxy session runs at a time.",
+                "at it. Returns a session_id; up to "
+                f"{MAX_SESSIONS} sessions can run concurrently, so use "
+                "listen_port 0 to avoid port clashes.",
                 {
                     "target": target_prop,
                     "listen_host": {
@@ -640,10 +720,26 @@ class EvilWAFMCPServer:
                 open_world=True,
             ),
             tool(
-                "proxy_stop",
-                "Stop the running proxy session and release its listening socket. "
-                "Captured records stay readable until proxy_clear_records.",
+                "proxy_list_sessions",
+                "List every open proxy session with its id, target, listen "
+                "address and uptime. Use the ids with the other proxy tools "
+                "when more than one session is running.",
                 {},
+                [],
+                self._tool_proxy_list_sessions,
+            ),
+            tool(
+                "proxy_stop",
+                "Stop a proxy session and release its listening socket. Captured "
+                "records stay readable until proxy_clear_records. Pass all=true "
+                "to stop every open session.",
+                {
+                    "session_id": session_prop,
+                    "all": {
+                        "type": "boolean",
+                        "description": "Stop every open session (default false).",
+                    },
+                },
                 [],
                 self._tool_proxy_stop,
                 read_only=False,
@@ -653,7 +749,9 @@ class EvilWAFMCPServer:
                 "proxy_status",
                 "Report whether a proxy session is running, its listen address, "
                 "target and HTTPS interception counters.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_status,
             ),
@@ -663,6 +761,7 @@ class EvilWAFMCPServer:
                 "record carries the request line, status code, timing and the "
                 "pass/block verdict used for WAF analysis.",
                 {
+                    "session_id": session_prop,
                     "limit": {
                         "type": "integer",
                         "description": "Maximum records to return (default 50, max 500).",
@@ -685,7 +784,9 @@ class EvilWAFMCPServer:
                 "proxy_get_metrics",
                 "Return proxy accounting: uptime, total/passed/blocked record "
                 "counts and spool state. Cheap to poll while traffic runs.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_get_metrics,
             ),
@@ -693,7 +794,9 @@ class EvilWAFMCPServer:
                 "proxy_clear_records",
                 "Discard all in-memory captured records. Use between test phases "
                 "so analysis is not polluted by earlier traffic.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_clear_records,
                 read_only=False,
@@ -704,10 +807,11 @@ class EvilWAFMCPServer:
                 "Export the generated MITM CA certificate so the client under test "
                 "can trust it. Returns the written file paths.",
                 {
+                    "session_id": session_prop,
                     "export_dir": {
                         "type": "string",
                         "description": "Directory to write the CA material into.",
-                    }
+                    },
                 },
                 [],
                 self._tool_proxy_export_ca,
@@ -865,12 +969,32 @@ class EvilWAFMCPServer:
         spool_path = _str_arg(args, "record_spool_path", required=False)
 
         with self._lock:
-            if self._interceptor is not None and self._interceptor.is_running():
-                raise ToolError(
-                    "a proxy session is already running at "
-                    f"{self._interceptor.get_listen_address()} for target "
-                    f"{self._interceptor_target!r}; call proxy_stop first"
+            self._reap_dead_sessions_unlocked()
+            if len(self._sessions) >= MAX_SESSIONS:
+                running = ", ".join(
+                    f"{s.session_id} ({s.interceptor.get_listen_address()})"
+                    for s in self._sessions.values()
                 )
+                raise ToolError(
+                    f"session cap reached: {MAX_SESSIONS} proxies already "
+                    f"running [{running}]; stop one before starting another"
+                )
+            if listen_port != 0:
+                clash = next(
+                    (
+                        s
+                        for s in self._sessions.values()
+                        if s.interceptor.get_listen_address()
+                        == f"{listen_host}:{listen_port}"
+                    ),
+                    None,
+                )
+                if clash is not None:
+                    raise ToolError(
+                        f"{listen_host}:{listen_port} is already used by session "
+                        f"{clash.session_id!r}; use listen_port 0 to let the OS "
+                        "pick a free port for a concurrent session"
+                    )
 
             interceptor = self._make_interceptor(
                 listen_host=listen_host,
@@ -882,52 +1006,128 @@ class EvilWAFMCPServer:
                 record_spool_path=spool_path or None,
             )
             interceptor.start()
-            self._interceptor = interceptor
-            self._interceptor_target = target
+            self._session_seq += 1
+            session_id = f"s{self._session_seq}"
+            session = ProxySession(session_id, interceptor, target, host)
+            self._sessions[session_id] = session
 
         return {
             "started": True,
+            "session_id": session_id,
             "target": target,
             "target_host": host,
             "listen_address": interceptor.get_listen_address(),
             "intercept_https": intercept_https,
             "override_ip": override_ip or None,
             "record_spool_path": spool_path or None,
+            "active_sessions": len(self._sessions),
             "hint": "Point the tool under test at this address, e.g. "
             f"curl --proxy http://{interceptor.get_listen_address()} {target}",
         }
 
-    def _active_interceptor(self) -> Any:
-        interceptor = self._interceptor
-        if interceptor is None:
+    def _reap_dead_sessions_unlocked(self) -> None:
+        """Drop sessions whose listener has died, so the cap reflects reality."""
+        for session_id, session in list(self._sessions.items()):
+            if not session.interceptor.is_running():
+                del self._sessions[session_id]
+
+    def _resolve_session(self, args: Dict[str, Any]) -> ProxySession:
+        """Pick the session a tool call refers to.
+
+        An explicit session_id always wins. With exactly one session the id is
+        optional, which is what keeps single-session use unchanged. With
+        several, the call is ambiguous and must fail rather than guess at
+        which proxy the caller meant.
+        """
+        session_id = _str_arg(args, "session_id", required=False)
+        if session_id:
+            session = self._sessions.get(session_id)
+            if session is None:
+                known = sorted(self._sessions) or ["none"]
+                raise ToolError(
+                    f"unknown session_id {session_id!r}; open sessions: "
+                    f"{', '.join(known)}"
+                )
+            return session
+        if not self._sessions:
             raise ToolError("no proxy session; call proxy_start first")
-        return interceptor
+        if len(self._sessions) > 1:
+            raise ToolError(
+                f"{len(self._sessions)} proxy sessions are open "
+                f"({', '.join(sorted(self._sessions))}); pass session_id to say "
+                "which one"
+            )
+        return next(iter(self._sessions.values()))
+
+    def _active_interceptor(self, args: Optional[Dict[str, Any]] = None) -> Any:
+        return self._resolve_session(args or {}).interceptor
+
+    def _tool_proxy_list_sessions(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._reap_dead_sessions_unlocked()
+            sessions = [s.describe() for s in self._sessions.values()]
+        return {
+            "count": len(sessions),
+            "max_sessions": MAX_SESSIONS,
+            "sessions": sessions,
+        }
 
     def _tool_proxy_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        stop_all = _bool_arg(args, "all", False)
         with self._lock:
-            interceptor = self._interceptor
-            if interceptor is None:
+            if stop_all:
+                stopped = []
+                for session in list(self._sessions.values()):
+                    was_running = bool(session.interceptor.is_running())
+                    session.interceptor.stop()
+                    stopped.append(
+                        {
+                            "session_id": session.session_id,
+                            "target": session.target,
+                            "was_running": was_running,
+                        }
+                    )
+                self._sessions.clear()
+                return {"stopped": len(stopped), "sessions": stopped}
+
+            if not self._sessions:
                 return {"stopped": False, "reason": "no proxy session was running"}
-            was_running = interceptor.is_running()
-            interceptor.stop()
-            self._interceptor = None
-            target = self._interceptor_target
-            self._interceptor_target = None
-        return {"stopped": True, "was_running": was_running, "target": target}
+            session = self._resolve_session(args)
+            was_running = bool(session.interceptor.is_running())
+            session.interceptor.stop()
+            del self._sessions[session.session_id]
+        return {
+            "stopped": True,
+            "session_id": session.session_id,
+            "was_running": was_running,
+            "target": session.target,
+            "remaining_sessions": len(self._sessions),
+        }
 
     def _tool_proxy_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._interceptor
-        if interceptor is None:
-            return {"running": False, "target": None}
-        return {
-            "running": bool(interceptor.is_running()),
-            "target": self._interceptor_target,
-            "listen_address": interceptor.get_listen_address(),
-            "intercept_https": bool(getattr(interceptor, "intercept_https", False)),
-            "https_intercepted": int(getattr(interceptor, "https_intercepted", 0)),
-            "https_tunneled": int(getattr(interceptor, "https_tunneled", 0)),
-            "https_errors": int(getattr(interceptor, "https_errors", 0)),
-        }
+        if not self._sessions:
+            return {"running": False, "target": None, "sessions": 0}
+        session = self._resolve_session(args)
+        interceptor = session.interceptor
+        payload = session.describe()
+        payload.update(
+            {
+                "intercept_https": bool(getattr(interceptor, "intercept_https", False)),
+                "https_intercepted": int(getattr(interceptor, "https_intercepted", 0)),
+                "https_tunneled": int(getattr(interceptor, "https_tunneled", 0)),
+                "https_errors": int(getattr(interceptor, "https_errors", 0)),
+                "sessions": len(self._sessions),
+            }
+        )
+        return payload
+
+    def close(self) -> Dict[str, Any]:
+        """Stop every session. Called when the stdio loop ends.
+
+        Without this, a client disconnecting leaves listeners bound for the
+        lifetime of the process.
+        """
+        return self._tool_proxy_stop({"all": True})
 
     @staticmethod
     def _summarize_record(record: Any) -> Dict[str, Any]:
@@ -936,7 +1136,7 @@ class EvilWAFMCPServer:
         return dict(RecordStore.serialize_record(record))
 
     def _tool_proxy_get_records(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         limit = _int_arg(args, "limit", 50, minimum=1, maximum=500)
         only_blocked = _bool_arg(args, "only_blocked", False)
         include_spooled = _bool_arg(args, "include_spooled", False)
@@ -963,20 +1163,22 @@ class EvilWAFMCPServer:
         return payload
 
     def _tool_proxy_get_metrics(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        session = self._resolve_session(args)
+        interceptor = session.interceptor
         metrics = dict(interceptor.get_metrics() or {})
-        metrics["target"] = self._interceptor_target
+        metrics["target"] = session.target
+        metrics["session_id"] = session.session_id
         metrics["running"] = bool(interceptor.is_running())
         return metrics
 
     def _tool_proxy_clear_records(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         cleared = len(interceptor.get_records())
         interceptor.clear_records()
         return {"cleared": cleared}
 
     def _tool_proxy_export_ca(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         export_dir = _str_arg(args, "export_dir", required=False)
         paths = interceptor.export_ca_certificates(export_dir or None)
         return {
@@ -1228,6 +1430,9 @@ def serve(
         response = srv.handle_message(message)
         if response is not None:
             _write(sink, response)
+    # The client has gone. Without this, every proxy started in the session
+    # keeps its listener bound for the lifetime of the process.
+    srv.close()
     return 0
 
 
