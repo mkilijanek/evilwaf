@@ -28,7 +28,16 @@ def _single_request(proxy_url: str, target_url: str, timeout: float) -> Sample:
             proxies={"http": proxy_url, "https": proxy_url},
         )
         latency_ms = (time.perf_counter() - start) * 1000.0
-        return Sample(status_code=resp.status_code, latency_ms=latency_ms, ok=True)
+        # A reply is not a success. 4xx is the proxy doing its job -- a WAF block
+        # is a 403 relayed faithfully -- but 5xx is the proxy itself failing, and
+        # the controlled origin in this benchmark never emits one. Counting every
+        # reply as ok made success_rate blind: a proxy returning 502 to four
+        # requests in five still scored 1.00 and passed the CI budget.
+        return Sample(
+            status_code=resp.status_code,
+            latency_ms=latency_ms,
+            ok=resp.status_code < 500,
+        )
     except Exception:
         latency_ms = (time.perf_counter() - start) * 1000.0
         return Sample(status_code=0, latency_ms=latency_ms, ok=False)
