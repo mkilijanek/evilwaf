@@ -70,6 +70,70 @@ def _hardened_tls_client_context() -> ssl.SSLContext:
     return ctx
 
 
+class VerificationGrade(Enum):
+    """How strong the evidence is that an IP is really the origin.
+
+    "This IP served the target's content" does not prove "this IP is the
+    origin": it could be another CDN node, a shared host or a caching layer.
+    Collapsing that into a single bool forced callers to either over-trust a
+    content match or discard the signal entirely.
+    """
+
+    UNVERIFIED = "unverified"
+    CONTENT_MATCH = "content_match"
+    CERT_MATCH = "cert_match"
+    CONFIRMED = "confirmed"
+
+    @property
+    def rank(self) -> int:
+        return _VERIFICATION_RANK[self]
+
+    @property
+    def is_verified(self) -> bool:
+        """True for any grade carrying positive evidence."""
+        return self is not VerificationGrade.UNVERIFIED
+
+    @classmethod
+    def from_checks(cls, cert_ok: bool, http_ok: bool) -> "VerificationGrade":
+        if cert_ok and http_ok:
+            return cls.CONFIRMED
+        if cert_ok:
+            # A certificate covering the domain is the stronger single signal:
+            # it is bound to the name, where content can be served by any
+            # cache or shared host fronting it.
+            return cls.CERT_MATCH
+        if http_ok:
+            return cls.CONTENT_MATCH
+        return cls.UNVERIFIED
+
+    @property
+    def summary(self) -> str:
+        return _VERIFICATION_SUMMARY[self]
+
+
+_VERIFICATION_RANK: dict[VerificationGrade, int] = {
+    VerificationGrade.UNVERIFIED: 0,
+    VerificationGrade.CONTENT_MATCH: 1,
+    VerificationGrade.CERT_MATCH: 2,
+    VerificationGrade.CONFIRMED: 3,
+}
+
+_VERIFICATION_SUMMARY: dict[VerificationGrade, str] = {
+    VerificationGrade.UNVERIFIED: "no direct evidence this IP serves the target",
+    VerificationGrade.CONTENT_MATCH: (
+        "served the target's content, which a CDN node, shared host or cache "
+        "can also do"
+    ),
+    VerificationGrade.CERT_MATCH: (
+        "presented a certificate covering the target domain"
+    ),
+    VerificationGrade.CONFIRMED: (
+        "presented a certificate covering the target domain and served its "
+        "content"
+    ),
+}
+
+
 class ConfidenceLevel(Enum):
     LOW      = 0.40
     MEDIUM   = 0.60
@@ -142,7 +206,7 @@ class OriginResult:
     details: dict            = field(default_factory=dict)
     timestamp: float         = field(default_factory=time.monotonic)
     waf_vendor: WAFVendor    = WAFVendor.UNKNOWN
-    verified: bool           = False
+    verification: VerificationGrade = VerificationGrade.UNVERIFIED
     cert_verified: bool      = False
     http_verified: bool      = False
     cross_source_count: int  = 1
@@ -151,6 +215,26 @@ class OriginResult:
     country: Optional[str]   = None
     ports: list[int]         = field(default_factory=list)
     hostnames: list[str]     = field(default_factory=list)
+
+    @property
+    def verified(self) -> bool:
+        """Any positive evidence. Derived, so it cannot drift from the grade.
+
+        Kept because callers and the JSON report still ask this question; use
+        `verification` when the strength of the evidence matters.
+        """
+        return self.verification.is_verified
+
+    def record_verification(self, cert_ok: bool, http_ok: bool) -> VerificationGrade:
+        """Store the outcome of a verification attempt.
+
+        These three attributes were previously assigned as a triple at four
+        separate call sites, which is how they could fall out of step.
+        """
+        self.cert_verified = cert_ok
+        self.http_verified = http_ok
+        self.verification = VerificationGrade.from_checks(cert_ok, http_ok)
+        return self.verification
 
     def __hash__(self) -> int:
         return hash(self.ip)
@@ -181,12 +265,13 @@ class ReconReport:
             if result.confidence > ex.confidence:
                 ex.confidence = result.confidence
             ex.details.update(result.details)
-            if result.verified:
-                ex.verified = True
-            if result.cert_verified:
-                ex.cert_verified = True
-            if result.http_verified:
-                ex.http_verified = True
+            # Merge the underlying checks and re-derive the grade, so the
+            # grade can never disagree with the flags it is computed from.
+            if result.cert_verified or result.http_verified:
+                ex.record_verification(
+                    ex.cert_verified or result.cert_verified,
+                    ex.http_verified or result.http_verified,
+                )
             if result.asn and not ex.asn:
                 ex.asn = result.asn
             if result.org and not ex.org:
@@ -200,8 +285,17 @@ class ReconReport:
 
     def _update_best(self) -> None:
         if self.origin_candidates:
-            pool = [r for r in self.origin_candidates if r.verified] or self.origin_candidates
-            self.best_candidate = max(pool, key=lambda r: (r.confidence, r.cross_source_count))
+            # Rank on evidence strength first. The previous pool filter treated
+            # every verified candidate alike, so a bare content match could
+            # outrank a certificate match on confidence alone.
+            self.best_candidate = max(
+                self.origin_candidates,
+                key=lambda r: (
+                    r.verification.rank,
+                    r.confidence,
+                    r.cross_source_count,
+                ),
+            )
 
     def get_cross_source_ips(self, min_sources: int = 2) -> list[OriginResult]:
         return [r for r in self.origin_candidates if r.cross_source_count >= min_sources]
@@ -210,7 +304,11 @@ class ReconReport:
     def sorted_candidates(self) -> list[OriginResult]:
         return sorted(
             self.origin_candidates,
-            key=lambda r: (r.confidence, r.cross_source_count),
+            key=lambda r: (
+                r.verification.rank,
+                r.confidence,
+                r.cross_source_count,
+            ),
             reverse=True,
         )
 
@@ -1281,9 +1379,7 @@ class CrossSourceCorrelator:
                         continue
                     ok, cert_ok, http_ok = vr
                     c = newly_verified[i]
-                    c.verified      = ok
-                    c.cert_verified = cert_ok
-                    c.http_verified = http_ok
+                    c.record_verification(cert_ok, http_ok)
                     if ok:
                         bonus = 0.0
                         if cert_ok:
@@ -1348,9 +1444,7 @@ class OriginServerIPHunter:
                 ok, cert_ok, http_ok = await loop.run_in_executor(
                     None, self._verifier.verify, self._manual_ip
                 )
-                result.verified      = ok
-                result.cert_verified = cert_ok
-                result.http_verified = http_ok
+                result.record_verification(cert_ok, http_ok)
                 if ok:
                     result.confidence = min(result.confidence + 0.05, 1.0)
             if self._enrich:
@@ -1395,9 +1489,7 @@ class OriginServerIPHunter:
                     if not isinstance(vr, tuple):
                         continue
                     ok, cert_ok, http_ok = vr
-                    unverified[i].verified      = ok
-                    unverified[i].cert_verified = cert_ok
-                    unverified[i].http_verified = http_ok
+                    unverified[i].record_verification(cert_ok, http_ok)
                     if ok:
                         bonus = 0.0
                         if cert_ok:
