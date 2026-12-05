@@ -1,9 +1,12 @@
+import asyncio
 import io
 import json
 import os
 import sys
 import tempfile
 import types
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -620,7 +623,12 @@ class OriginToolTest(unittest.TestCase):
         server, _ = make_server()
         report = self._fake_report()
         hunter_cls = mock.Mock()
-        hunter_cls.return_value = types.SimpleNamespace(hunt=mock.Mock())
+        hunter_cls.return_value = types.SimpleNamespace(
+            hunt=mock.Mock(),
+            scanners_done=10,
+            scanners_total=10,
+            live_report=report,
+        )
 
         with (
             mock.patch("chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls),
@@ -1461,3 +1469,356 @@ class SessionScopedResourceTest(unittest.TestCase):
         server, _ = make_server()
         err, _ = read_resource(server, "http://example.com/x")
         self.assertIn("unknown resource uri", err["message"])
+
+
+class FakeHunter:
+    """Stands in for OriginServerIPHunter over the MCP hunt surface."""
+
+    def __init__(self, report, scanners=3, block=None, error=None):
+        self._report = report
+        self.scanners_total = scanners
+        self.scanners_done = 0
+        self._block = block
+        self._error = error
+        self.progress_callback = None
+
+    @property
+    def live_report(self):
+        return self._report
+
+    async def hunt(self):
+        for i in range(self.scanners_total):
+            self.scanners_done = i + 1
+            if self.progress_callback:
+                self.progress_callback(
+                    {
+                        "scanner": f"S{i}",
+                        "outcome": "ok",
+                        "results": i,
+                        "completed": i + 1,
+                        "total": self.scanners_total,
+                    }
+                )
+        if self._block is not None:
+            # Await rather than block: a blocking wait inside a coroutine
+            # stalls the event loop, so asyncio.wait_for could never fire.
+            deadline = time.time() + 5
+            while not self._block.is_set() and time.time() < deadline:
+                await asyncio.sleep(0.01)
+        if self._error:
+            raise RuntimeError(self._error)
+        return self._report
+
+
+def install_fake_hunter(server, report, **kw):
+    """Point the server's hunter factory at a FakeHunter."""
+    made = []
+
+    def factory(host, args, **extra):
+        h = FakeHunter(report, **kw)
+        h.progress_callback = extra.get("progress_callback")
+        made.append(h)
+        return h
+
+    server._make_hunter = factory
+    return made
+
+
+class HuntProgressTest(unittest.TestCase):
+    """notifications/progress and partial results (issue #46)."""
+
+    def _report(self):
+        return OriginToolTest._fake_report(OriginToolTest())
+
+    def test_sync_hunt_emits_progress_with_the_client_token(self):
+        notes = []
+        server, _ = make_server()
+        server._notification_sink = notes.append
+        install_fake_hunter(server, self._report())
+
+        is_error, payload = call_tool(
+            server, "origin_hunt", {"target": IN_SCOPE, "progressToken": "tok-1"}
+        )
+        self.assertFalse(is_error)
+        progress = [n for n in notes if n["method"] == "notifications/progress"]
+        self.assertEqual(len(progress), 3)
+        self.assertEqual(progress[0]["params"]["progressToken"], "tok-1")
+        self.assertEqual(progress[-1]["params"]["progress"], 3)
+        self.assertEqual(progress[-1]["params"]["total"], 3)
+        self.assertIn("S2: ok", progress[-1]["params"]["message"])
+        self.assertEqual(payload["scanners_completed"], 3)
+        self.assertFalse(payload["partial"])
+
+    def test_progress_without_a_token_omits_it(self):
+        # Spec: progressToken is echoed only when the client supplied one.
+        notes = []
+        server, _ = make_server()
+        server._notification_sink = notes.append
+        install_fake_hunter(server, self._report())
+        call_tool(server, "origin_hunt", {"target": IN_SCOPE})
+        self.assertNotIn("progressToken", notes[0]["params"])
+
+    def test_no_sink_means_no_notifications_and_no_crash(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        is_error, payload = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertEqual(len(payload["progress"]), 3)
+
+    def test_a_broken_sink_does_not_fail_the_tool(self):
+        server, _ = make_server()
+
+        def explode(_payload):
+            raise OSError("client disconnected")
+
+        server._notification_sink = explode
+        install_fake_hunter(server, self._report())
+        is_error, _ = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+
+    def test_sync_hunt_is_complete_not_partial_by_default(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        _, payload = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
+        self.assertFalse(payload["partial"])
+        self.assertNotIn("partial_reason", payload)
+        # The pre-#46 fields are all still present and unchanged.
+        self.assertEqual(payload["best_candidate_ip"], "203.0.113.10")
+        self.assertEqual(payload["waf_vendor"], "cloudflare")
+        self.assertIn("heuristic", payload["caveat"])
+
+    def test_deadline_returns_partial_results_instead_of_raising(self):
+        server, _ = make_server()
+        gate = threading.Event()
+        install_fake_hunter(server, self._report(), block=gate)
+        try:
+            is_error, payload = call_tool(
+                server, "origin_hunt", {"target": IN_SCOPE, "deadline": 0.2}
+            )
+        finally:
+            gate.set()
+        # The point of #46: a hit deadline yields what was correlated, not
+        # an error that discards it.
+        self.assertFalse(is_error)
+        self.assertTrue(payload["partial"])
+        self.assertIn("deadline of 0.2s elapsed", payload["partial_reason"])
+        self.assertEqual(payload["best_candidate_ip"], "203.0.113.10")
+        self.assertEqual(payload["duration_seconds"], 0.2)
+
+
+class AsyncHuntTest(unittest.TestCase):
+    """origin_hunt_start / origin_hunt_status (issue #46)."""
+
+    def _report(self):
+        return OriginToolTest._fake_report(OriginToolTest())
+
+    def _wait(self, server, hunt_id, state="complete", timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            _, payload = call_tool(server, "origin_hunt_status", {"hunt_id": hunt_id})
+            if payload.get("state") == state:
+                return payload
+            time.sleep(0.01)
+        self.fail(f"hunt {hunt_id} never reached {state}: {payload}")
+
+    def test_start_returns_immediately_then_completes(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        is_error, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertEqual(start["hunt_id"], "h1")
+        self.assertEqual(start["scanners_total"], 3)
+        self.assertIn("origin_hunt_status", start["hint"])
+
+        done = self._wait(server, "h1")
+        self.assertFalse(done["partial"])
+        self.assertEqual(done["scanners_completed"], 3)
+        self.assertEqual(done["scanners_pending"], 0)
+        self.assertEqual(done["best_candidate_ip"], "203.0.113.10")
+        self.assertEqual(len(done["progress"]), 3)
+
+    def test_status_mid_run_is_marked_partial_and_still_has_candidates(self):
+        server, _ = make_server()
+        gate = threading.Event()
+        install_fake_hunter(server, self._report(), block=gate)
+        _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        try:
+            running = self._wait(server, start["hunt_id"], state="running")
+            self.assertTrue(running["partial"])
+            # The live report accumulates, so a mid-run read is useful.
+            self.assertEqual(running["best_candidate_ip"], "203.0.113.10")
+            self.assertGreaterEqual(running["elapsed_seconds"], 0)
+        finally:
+            gate.set()
+        self._wait(server, start["hunt_id"])
+
+    def test_a_failed_hunt_reports_its_error(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report(), error="upstream exploded")
+        _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        failed = self._wait(server, start["hunt_id"], state="failed")
+        self.assertIn("upstream exploded", failed["error"])
+
+    def test_unknown_hunt_id_lists_the_known_ones(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        is_error, payload = call_tool(server, "origin_hunt_status", {"hunt_id": "nope"})
+        self.assertTrue(is_error)
+        self.assertIn("unknown hunt_id 'nope'", payload["error"])
+        self.assertIn(start["hunt_id"], payload["error"])
+
+    def test_hunt_list(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        _, payload = call_tool(server, "origin_hunt_list")
+        self.assertEqual(payload["count"], 2)
+        self.assertEqual(payload["max_hunts"], ms.MAX_HUNTS)
+        self.assertEqual([h["hunt_id"] for h in payload["hunts"]], ["h1", "h2"])
+
+    def test_hunt_cap_is_enforced(self):
+        server, _ = make_server()
+        gate = threading.Event()
+        install_fake_hunter(server, self._report(), block=gate)
+        try:
+            for _ in range(ms.MAX_HUNTS):
+                is_error, _ = call_tool(
+                    server, "origin_hunt_start", {"target": IN_SCOPE}
+                )
+                self.assertFalse(is_error)
+            is_error, payload = call_tool(
+                server, "origin_hunt_start", {"target": IN_SCOPE}
+            )
+            self.assertTrue(is_error)
+            self.assertIn("hunt cap reached", payload["error"])
+        finally:
+            gate.set()
+
+    def test_start_is_scope_checked(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        is_error, payload = call_tool(
+            server, "origin_hunt_start", {"target": OUT_OF_SCOPE}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("authorization scope refused", payload["error"])
+        _, listed = call_tool(server, "origin_hunt_list")
+        self.assertEqual(listed["count"], 0)
+
+    def test_async_progress_notifications_carry_the_hunt_id(self):
+        notes = []
+        server, _ = make_server()
+        server._notification_sink = notes.append
+        install_fake_hunter(server, self._report())
+        _, start = call_tool(
+            server,
+            "origin_hunt_start",
+            {"target": IN_SCOPE, "progressToken": "tok-9"},
+        )
+        self._wait(server, start["hunt_id"])
+        progress = [n for n in notes if n["method"] == "notifications/progress"]
+        self.assertEqual(len(progress), 3)
+        self.assertEqual(progress[0]["params"]["hunt_id"], start["hunt_id"])
+        self.assertEqual(progress[0]["params"]["progressToken"], "tok-9")
+
+
+class ServeNotificationSinkTest(unittest.TestCase):
+    def test_serve_wires_a_sink_that_serializes_writes(self):
+        out = io.StringIO()
+        server, _ = make_server()
+        install_fake_hunter(server, OriginToolTest._fake_report(OriginToolTest()))
+        request = json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "origin_hunt",
+                    "arguments": {"target": IN_SCOPE, "progressToken": "t"},
+                },
+            }
+        )
+        ms.serve(stdin=io.StringIO(request + "\n"), stdout=out, server=server)
+        lines = [json.loads(line) for line in out.getvalue().splitlines() if line]
+        methods = [line.get("method") for line in lines]
+        self.assertEqual(methods.count("notifications/progress"), 3)
+        # Progress precedes the response it belongs to.
+        self.assertEqual(methods[-1], None)
+        self.assertEqual(lines[-1]["id"], 1)
+
+    def test_serve_does_not_replace_an_existing_sink(self):
+        notes = []
+        sink = notes.append
+        server, _ = make_server()
+        server._notification_sink = sink
+        ms.serve(stdin=io.StringIO(""), stdout=io.StringIO(), server=server)
+        self.assertIs(server._notification_sink, sink)
+
+
+class HuntRetentionTest(unittest.TestCase):
+    """The cap limits concurrency; finished hunts stay readable (issue #46)."""
+
+    def _report(self):
+        return OriginToolTest._fake_report(OriginToolTest())
+
+    def _drain(self, server, hunt_id, timeout=5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            _, p = call_tool(server, "origin_hunt_status", {"hunt_id": hunt_id})
+            if p.get("state") != "running":
+                return p
+            time.sleep(0.01)
+        self.fail(f"{hunt_id} never finished")
+
+    def test_finished_hunts_do_not_consume_cap_slots(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        # More hunts than the cap, run to completion one after another.
+        for i in range(ms.MAX_HUNTS + 2):
+            is_error, start = call_tool(
+                server, "origin_hunt_start", {"target": IN_SCOPE}
+            )
+            self.assertFalse(is_error, f"start {i} refused: {start}")
+            self._drain(server, start["hunt_id"])
+
+    def test_results_stay_readable_after_completion(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+        self._drain(server, start["hunt_id"])
+        # Read it twice: retention must not be consumed by reading.
+        for _ in range(2):
+            is_error, payload = call_tool(
+                server, "origin_hunt_status", {"hunt_id": start["hunt_id"]}
+            )
+            self.assertFalse(is_error)
+            self.assertEqual(payload["state"], "complete")
+            self.assertEqual(payload["best_candidate_ip"], "203.0.113.10")
+
+    def test_retained_finished_hunts_are_bounded(self):
+        server, _ = make_server()
+        install_fake_hunter(server, self._report())
+        ids = []
+        for _ in range(ms.MAX_HUNTS + 3):
+            _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+            self._drain(server, start["hunt_id"])
+            ids.append(start["hunt_id"])
+        _, listed = call_tool(server, "origin_hunt_list")
+        self.assertLessEqual(listed["count"], ms.MAX_HUNTS + 1)
+        # The newest survive; the oldest are dropped.
+        self.assertIn(ids[-1], [h["hunt_id"] for h in listed["hunts"]])
+        self.assertNotIn(ids[0], [h["hunt_id"] for h in listed["hunts"]])
+
+    def test_list_reports_running_separately(self):
+        server, _ = make_server()
+        gate = threading.Event()
+        install_fake_hunter(server, self._report(), block=gate)
+        try:
+            call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
+            _, listed = call_tool(server, "origin_hunt_list")
+            self.assertEqual(listed["running"], 1)
+            self.assertEqual(listed["max_concurrent_hunts"], ms.MAX_HUNTS)
+        finally:
+            gate.set()
