@@ -38,6 +38,14 @@ coverage report -m --fail-under=100
 python3 benchmarks/proxy_benchmark.py --proxy http://127.0.0.1:8080 --target http://127.0.0.1:18080
 ```
 
+Dependencies are declared as ranges in `requirements.in` and pinned in
+`requirements.lock`. After changing `requirements.in`, refresh the lockfile:
+
+```bash
+scripts/compile-lockfile.sh            # refresh pins to the latest allowed
+scripts/compile-lockfile.sh --check    # what CI verifies
+```
+
 Quality/security checks run in CI:
 - Ruff (`F`, `E9`)
 - Black formatting check (selected modules)
