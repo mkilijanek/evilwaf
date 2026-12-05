@@ -53,11 +53,11 @@ jobs:
 
       - name: Format check (Black)
         run: |
-          black --check core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py
+          black --check core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py core/mcp_http.py
 
       - name: Type check (Mypy)
         run: |
-          mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py
+          mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py core/mcp_http.py
           mypy --strict --ignore-missing-imports benchmarks/proxy_benchmark.py benchmarks/check_budgets.py
           mypy --follow-imports=skip --ignore-missing-imports \
             --check-untyped-defs \
