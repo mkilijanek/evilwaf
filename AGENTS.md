@@ -12,7 +12,7 @@ Keep new logic in `core/` or `chemistry/` modules, and keep `evilwaf.py` focused
 
 ## Build, Test, and Development Commands
 - `python3 -m venv .venv && source .venv/bin/activate`: create and activate a virtual environment.
-- `pip install -r requirements.txt`: install runtime dependencies.
+- `pip install -r requirements.lock`: install pinned runtime dependencies.
 - `python3 evilwaf.py -t https://example.com --no-tui`: run in headless mode.
 - `python3 -m unittest discover -s tests -v`: run unit tests.
 - `python3 -m py_compile evilwaf.py core/*.py chemistry/*.py`: quick syntax validation.

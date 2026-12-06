@@ -22,7 +22,12 @@ from core.interceptor import (
 )
 from core.proxy_file import load_proxy_file
 from core.waf_detector import WAFDetector
-from chemistry.origin_server_ip import OriginServerIPHunter, ReconReport, OriginResult
+from chemistry.origin_server_ip import (
+    OriginServerIPHunter,
+    ReconReport,
+    OriginResult,
+    VerificationGrade,
+)
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -91,12 +96,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
         tag          = "NEW" if is_new else "UPD"
         verified_str = ""
         if result.verified:
-            parts = []
-            if result.cert_verified:
-                parts.append("cert")
-            if result.http_verified:
-                parts.append("http")
-            verified_str = f" verified={'+'.join(parts)}"
+            verified_str = f" evidence={result.verification.value}"
         cross_str = f" sources={result.cross_source_count}" if result.cross_source_count > 1 else ""
         print(
             f"  [{tag}] {result.ip:<18}"
@@ -159,9 +159,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
                     if not isinstance(vr, tuple):
                         continue
                     ok, cert_ok, http_ok        = vr
-                    unverified[i].verified      = ok
-                    unverified[i].cert_verified = cert_ok
-                    unverified[i].http_verified = http_ok
+                    unverified[i].record_verification(cert_ok, http_ok)
                     if ok:
                         bonus = 0.0
                         if cert_ok:
@@ -197,20 +195,22 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
         print(f"\n{'='*60}")
         print(f"  Hunt complete in {elapsed:.1f}s")
         print(f"  Total candidates : {len(report.origin_candidates)}")
-        print(f"  Verified IPs     : {len(report.verified_ips)}")
+        confirmed = [
+            r for r in report.origin_candidates
+            if r.verification is VerificationGrade.CONFIRMED
+        ]
+        print(
+            f"  Verified IPs     : {len(report.verified_ips)}"
+            f" ({len(confirmed)} confirmed)"
+        )
         print()
 
         if report.sorted_candidates:
-            print("  Candidates (ranked by confidence):")
+            print("  Candidates (ranked by evidence, then confidence):")
             for r in report.sorted_candidates[:10]:
                 verified_tag = ""
                 if r.verified:
-                    parts = []
-                    if r.cert_verified:
-                        parts.append("cert")
-                    if r.http_verified:
-                        parts.append("http")
-                    verified_tag = f" [VERIFIED:{'+'.join(parts)}]"
+                    verified_tag = f" [{r.verification.value.upper()}]"
                 org_str     = f" org={r.org}"         if r.org     else ""
                 country_str = f" country={r.country}" if r.country else ""
                 cross_str   = f" sources={r.cross_source_count}"
@@ -228,7 +228,8 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
             print(f"\n  Best candidate   : {best.ip}")
             print(f"  Confidence       : {best.confidence:.0%}")
             print(f"  Source           : {best.source}")
-            print(f"  Verified         : {best.verified}")
+            print(f"  Evidence         : {best.verification.value}")
+            print(f"                     {best.verification.summary}")
             if best.org:
                 print(f"  Org              : {best.org}")
             if best.country:

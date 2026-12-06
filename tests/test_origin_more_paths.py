@@ -26,7 +26,14 @@ class OriginMorePathsTest(unittest.IsolatedAsyncioTestCase):
                 return False
 
             def getpeercert(self):
-                return {"subjectAltName": [("DNS", "*.example.com")]}
+                # A real certificate lists the apex next to the wildcard;
+                # "*.example.com" alone does not cover "example.com".
+                return {
+                    "subjectAltName": [
+                        ("DNS", "example.com"),
+                        ("DNS", "*.example.com"),
+                    ]
+                }
 
         class Ctx:
             check_hostname = False
@@ -41,7 +48,8 @@ class OriginMorePathsTest(unittest.IsolatedAsyncioTestCase):
 
         report = o.ReconReport("example.com")
         a = o.OriginResult("8.8.8.8", "s1", 0.5, org="X", asn="AS1", cert_verified=True, http_verified=True)
-        b = o.OriginResult("8.8.8.8", "s2", 0.9, details={"k": "v"}, verified=True)
+        b = o.OriginResult("8.8.8.8", "s2", 0.9, details={"k": "v"},
+                           verification=o.VerificationGrade.CONFIRMED)
         report.add(a)
         report.add(b)
         self.assertEqual(report.best_candidate.ip, "8.8.8.8")
