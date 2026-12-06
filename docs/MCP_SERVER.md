@@ -51,11 +51,29 @@ Hostnames are compared case-insensitively with the trailing dot stripped.
 Bare IPv6 literals are recognised before URL parsing, so `fd00::1` is not
 silently truncated to `fd00`.
 
+## Installing
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.lock   # pinned, reproducible
+.venv/bin/pip install .                      # provides the console scripts
+```
+
+`requirements.lock` stays the reproducible dependency path; installing the
+project itself adds the `evilwaf` and `evilwaf-mcp` entry points. Install the
+lockfile first, so the pinned versions win over the looser ranges in
+`requirements.in`.
+
 ## Running
 
 ```bash
-EVILWAF_MCP_ALLOWED_TARGETS=app.example.com \
-  python3 -m core.mcp_server
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com evilwaf-mcp
+```
+
+Without installing, the module form works from a clone:
+
+```bash
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m core.mcp_server
 ```
 
 The server reads newline-delimited JSON-RPC 2.0 on stdin and writes responses
@@ -64,11 +82,28 @@ stderr so the condition is visible in client logs.
 
 ### Claude Code / MCP client registration
 
+Installed, which needs no `cwd` and no `PYTHONPATH`:
+
 ```json
 {
   "mcpServers": {
     "evilwaf": {
-      "command": "python3",
+      "command": "/path/to/.venv/bin/evilwaf-mcp",
+      "env": {
+        "EVILWAF_MCP_ALLOWED_TARGETS": "app.example.com,*.staging.example.com"
+      }
+    }
+  }
+}
+```
+
+From a clone, without installing:
+
+```json
+{
+  "mcpServers": {
+    "evilwaf": {
+      "command": "/path/to/.venv/bin/python3",
       "args": ["-m", "core.mcp_server"],
       "cwd": "/path/to/evilwaf",
       "env": {
@@ -79,9 +114,299 @@ stderr so the condition is visible in client logs.
 }
 ```
 
-Run it from a virtualenv that has `requirements.lock` installed; the proxy,
-detector and recon tools import the project's runtime dependencies lazily on
-first use.
+Point `command` at the virtualenv's interpreter or script rather than a bare
+`python3`, so the server gets the environment its dependencies are installed
+in. The proxy, detector and recon tools import those lazily on first use.
+
+### Packaging note: top-level package names
+
+The distribution installs `core` and `chemistry` as **bare top-level
+packages**, because that is how they are laid out in the repository. Both are
+generic enough to collide with another distribution that ships the same name,
+so this project is deliberately **not published to any index** as it stands.
+
+Installing it into a dedicated virtualenv, as above, is safe and supported —
+the collision only matters in a shared environment. Moving the modules under
+an `evilwaf.` namespace is the prerequisite for publishing; it touches every
+import in the codebase and every test, so it is tracked separately rather
+than folded into the packaging change.
+
+## Sessions
+
+`proxy_start` returns a `session_id` and up to **4** proxies can run at once,
+which is what makes side-by-side work possible: comparing two WAF
+configurations, or testing one target through the CDN and another
+direct-to-origin, at the same time.
+
+```
+proxy_start  target=https://a.example  listen_port=0   -> session_id "s1"
+proxy_start  target=https://b.example  listen_port=0   -> session_id "s2"
+```
+
+Use `listen_port: 0` for concurrent sessions so the OS assigns each a free
+port. The default port is fixed, so a second start on the default still fails
+— as an explicit port clash, which is the accidental-double-start case worth
+catching.
+
+`proxy_list_sessions` reports every open session with its id, target, listen
+address and uptime.
+
+### When `session_id` is optional
+
+Every per-session tool — `proxy_stop`, `proxy_status`, `proxy_get_records`,
+`proxy_get_metrics`, `proxy_clear_records`, `proxy_export_ca` — takes an
+optional `session_id`:
+
+- **exactly one session open** — omit it; this is what keeps single-session
+  use and existing registrations working unchanged
+- **several open** — pass it. An omitted id is an **error**, not a guess at
+  which proxy you meant
+- **unknown id** — the error lists the open session ids
+
+`proxy_stop` also takes `all: true` to stop every session at once. Sessions
+are closed when the stdio loop ends, so a disconnecting client cannot leave
+listeners bound.
+
+A session whose listener has died is reaped, so it does not keep occupying a
+slot against the cap.
+
+## Transports
+
+### stdio (default)
+
+Unchanged, and still the default. A client launches the server as a
+subprocess and speaks newline-delimited JSON-RPC over the pipes.
+
+```
+python3 -m core.mcp_server
+```
+
+### Streamable HTTP
+
+For a networked client, or one shared between clients:
+
+```
+python3 -m core.mcp_server --transport http --host 127.0.0.1 --port 8765
+```
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/mcp` | One JSON-RPC request, one JSON response. A notification returns `202` with no body. |
+| `GET` | `/mcp` | SSE stream of server-initiated notifications, including `origin_hunt` progress. Requires `Accept: text/event-stream`. |
+| `DELETE` | `/mcp` | Close every proxy session. |
+
+`EvilWAFMCPServer.handle_message` is reused unchanged — it was already
+transport-free — so the tool, resource and prompt surface is identical on
+both transports.
+
+### Security
+
+**An HTTP-reachable EvilWAF is an HTTP-reachable scanner.** The listener is
+closed by default in three independent ways:
+
+1. **Loopback only.** A non-loopback bind is refused outright; `--allow-remote`
+   is required and never implied. Binding one logs a warning naming the risk.
+2. **Bearer token always.** Every request on every method needs
+   `Authorization: Bearer <token>`, compared in constant time. The token comes
+   from `--token` or `EVILWAF_MCP_TOKEN`, and is generated if neither is set.
+   It is printed to **stderr**, never stdout — stdout is a protocol stream for
+   the stdio transport.
+3. **Origin validation.** With no `--allowed-origin` set, only loopback origins
+   are accepted, which is what blocks a page on another site from driving the
+   scanner through a loopback port it is permitted to reach. Setting any
+   `--allowed-origin` replaces that default rather than adding to it.
+
+The `core/mcp_scope.py` allowlist still applies per call and is **not
+reachable from the wire**: no request can widen it.
+
+```
+$ python3 -m core.mcp_server --transport http --host 0.0.0.0
+evilwaf-mcp: refusing to bind '0.0.0.0': an HTTP-reachable EvilWAF is an
+HTTP-reachable scanner. Pass --allow-remote to override, and only behind
+your own authentication.
+$ echo $?
+2
+```
+
+There is no TLS here. Run it behind a reverse proxy that terminates TLS if it
+must be reachable off the host, and treat the token as a credential.
+
+## The bypass loop
+
+`proxy_get_records` observes traffic but cannot originate it, so probing a
+WAF meant driving an external HTTP client through the proxy. `request_send`
+closes that loop:
+
+```
+request_send  target=app.example  path="/search?q=' OR '1'='1"
+  -> status_code 403, record.blocked true
+
+request_send  target=app.example  method=POST  body="id=1 OR 1=1"
+  -> status_code 200, record.passed true
+```
+
+The request goes **through the session's proxy listener**, not straight out,
+so it traverses the full interception path and is scored and recorded exactly
+like external traffic. `record` therefore has the same shape as a
+`proxy_get_records` entry.
+
+A `403` is a **verdict, not a failure**: it arrives as a scored record with
+`transport_error: null`. Redirects are surfaced rather than followed, since
+some deployments answer a block with a redirect to a challenge page.
+
+### Payload encoding
+
+Payloads routinely contain spaces, quotes and angle brackets — exactly what
+WAF rules match on — and an unencoded space makes a request unsendable rather
+than blocked. `path` is percent-encoded for the request line, idempotently, so
+already-escaped input survives. Traversal payloads such as
+`/../../etc/passwd` are sent verbatim rather than normalised away, since
+normalising would silently defeat the test. Send a literal percent as `%25`.
+
+`path` must be a path, not an absolute URL — the host comes from `target` so
+it can be scope-checked.
+
+### `request_replay`
+
+Replays a captured request with optional overrides, returning both the
+original and the new record so verdicts can be compared:
+
+```
+request_replay  record_index=3  path="/login"
+  -> original.blocked true, record.blocked false
+```
+
+`record_index` defaults to `-1`, the most recent. Hop-by-hop and length
+headers (`Content-Length`, `Transfer-Encoding`, `Connection`, `Host`) are not
+copied from the capture, because the client recomputes them and copying
+produces malformed traffic. The origin is rebuilt from the record's host,
+port **and** scheme, so a replay reaches the port it was captured on.
+
+**The replayed host is re-checked against the current scope.** A record
+captured before the scope was narrowed is not replayable outside it.
+
+### `technique_list`
+
+Enumerates the traffic-shaping techniques this build implements, with the
+rate limit. These are **transport-layer** only — `tcp_fp`, `tls_fp`,
+`ip_rotation`, `h2` — the names the interceptor records in
+`technique_applied`. There is no payload-mutation engine in this build, so no
+such technique names are offered; compose payload variants in the
+`request_send` path or body and read the verdict back.
+
+### Rate limit
+
+`request_send` and `request_replay` share a budget of **30 requests per 60
+seconds, per proxy session**, so a model looping on payload variants cannot
+mount a flood against an in-scope host by accident. Each response reports
+`requests_remaining_in_window`; exceeding it is an error naming the retry
+delay. Concurrent sessions have independent budgets.
+
+## Long-running hunts
+
+`origin_hunt` drives ten scanners with a 90s default timeout each, so a full
+run can outlast a client's tool timeout. Three mechanisms address that; they
+compose, so pick what your client needs.
+
+### Progress notifications
+
+Both hunt entry points emit `notifications/progress` as each scanner settles,
+including the ones that time out or fail — a stalled scanner is exactly what
+you want reported. Pass `progressToken` and it is echoed back per the spec;
+without one, the notification still carries `progress`/`total`.
+
+```
+[1/10] DNSMisconfigurationScanner: ok (0 result(s))
+[2/10] CloudProviderLeakScanner: ok (0 result(s))
+...
+```
+
+### `deadline` — partial results instead of nothing
+
+```
+origin_hunt  target=app.example  deadline=30
+```
+
+On expiry the candidates already correlated are returned with
+`partial: true` and a `partial_reason` naming how many scanners had settled,
+rather than raising and discarding them. `deadline: 0` (the default) waits
+for every scanner, so existing calls are unchanged.
+
+### `origin_hunt_start` — poll instead of blocking
+
+For clients whose tool timeout is shorter than any useful run:
+
+```
+origin_hunt_start   target=app.example        -> hunt_id "h1"
+origin_hunt_status  hunt_id=h1                -> state, progress, candidates so far
+origin_hunt_list                              -> every hunt and its state
+```
+
+`origin_hunt_status` reads the **live** report, which accumulates as scanners
+settle, so a mid-run poll returns real candidates rather than nothing. It is
+marked `partial: true` while `state` is `running`, and `partial: false` once
+`complete`. A hunt that raised reports `state: failed` with the error.
+
+Up to **4 hunts run concurrently**. The cap counts *running* hunts only;
+finished ones stay addressable so their results remain readable, bounded so a
+long-lived server does not accumulate every report it ever produced.
+
+## Resources
+
+Capture artifacts are exposed as MCP resources, so a client can read them
+directly instead of calling a tool and parsing its result.
+
+| URI | Content | Needs a proxy session |
+| --- | --- | --- |
+| `evilwaf://scope` | The active authorization scope, as JSON | no |
+| `evilwaf://ca/certificate` | PEM for the generated MITM CA | yes |
+| `evilwaf://records/{index}` | One captured record, 0-based, oldest first | yes |
+| `evilwaf://spool/{limit}` | Up to `limit` records read back from the JSONL spool | yes |
+
+Each per-session URI also has a session-qualified form:
+
+```
+evilwaf://sessions/{session_id}/ca/certificate
+evilwaf://sessions/{session_id}/records/{index}
+evilwaf://sessions/{session_id}/spool/{limit}
+```
+
+`resources/list` lists the short form while exactly one session is open, and
+the qualified form once several are — so a **listed** URI is never ambiguous.
+Reading a short URI with several sessions open is the same error as omitting
+`session_id` on a tool.
+
+`resources/list` reports what is readable *now* — the scope always, plus the
+CA and one entry per buffered record once a session is running — rather than
+advertising URIs that would immediately fail. The two parameterized forms are
+also published through `resources/templates/list`.
+
+`evilwaf://scope` is deliberately readable when **no** scope is configured,
+since that is exactly the condition a client needs to discover.
+
+### Scope applies to reads too
+
+A record's host is re-checked against the current scope when it is read.
+`proxy_start` already gates the target, so a buffered record is in scope by
+construction — this matters when the scope is **narrowed after capture**.
+Stale records for a host that is no longer authorized are refused rather than
+remaining readable because they were collected earlier.
+
+## Prompts
+
+The flow below is also available as MCP prompts, so a client can start from a
+known-good sequence instead of re-deriving it.
+
+| Prompt | Argument | Purpose |
+| --- | --- | --- |
+| `waf_bypass_assessment` | `target` | Fingerprint the WAF, run traffic, report pass/block verdicts |
+| `origin_discovery` | `target` | Hunt the origin, then confirm a candidate via `override_ip` |
+| `rate_limit_evasion` | `target` | Observe rate limiting and rotate when blocks appear |
+
+Every prompt opens with an `AUTHORIZATION:` line naming the active scope, so
+scope is in context before any tool runs. With no scope configured, that line
+instead tells the model to stop and ask the operator, and not to work around
+it.
 
 ## Tools
 

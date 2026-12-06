@@ -1,0 +1,328 @@
+"""Streamable HTTP transport for the EvilWAF MCP server.
+
+``EvilWAFMCPServer.handle_message`` is transport-free, so this module only
+has to carry framing, authentication and the security checks the MCP spec
+requires of an HTTP transport. Stdlib only, to keep ``requirements.lock``
+minimal.
+
+An HTTP-reachable EvilWAF is an HTTP-reachable scanner, so the listener is
+closed by default in three independent ways: it binds loopback unless a
+non-loopback bind is explicitly requested, it refuses every request without a
+bearer token, and it refuses browser-originated requests whose ``Origin`` it
+does not recognise. The ``core.mcp_scope`` allowlist still applies per call
+and is not reachable from the wire.
+"""
+
+from __future__ import annotations
+
+import json
+import queue
+import secrets
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
+
+from core.mcp_server import EvilWAFMCPServer, PARSE_ERROR, _error_response
+
+MCP_PATH = "/mcp"
+MAX_BODY_BYTES = 4 * 1024 * 1024
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+# A stream is dropped rather than growing without bound if a client stops
+# reading; progress notifications are not worth unbounded memory.
+NOTIFICATION_QUEUE_LIMIT = 1000
+
+
+def is_loopback(host: str) -> bool:
+    return host.strip("[]").lower() in LOOPBACK_HOSTS
+
+
+def generate_token() -> str:
+    return secrets.token_urlsafe(32)
+
+
+class NotificationHub:
+    """Fan server-initiated notifications out to the open SSE streams."""
+
+    def __init__(self, limit: int = NOTIFICATION_QUEUE_LIMIT) -> None:
+        self._limit = limit
+        self._streams: List["queue.Queue[Optional[Dict[str, Any]]]"] = []
+        self._lock = threading.Lock()
+
+    def subscribe(self) -> "queue.Queue[Optional[Dict[str, Any]]]":
+        stream: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(self._limit)
+        with self._lock:
+            self._streams.append(stream)
+        return stream
+
+    def unsubscribe(self, stream: "queue.Queue[Optional[Dict[str, Any]]]") -> None:
+        with self._lock:
+            if stream in self._streams:
+                self._streams.remove(stream)
+
+    @property
+    def stream_count(self) -> int:
+        with self._lock:
+            return len(self._streams)
+
+    def publish(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            streams = list(self._streams)
+        for stream in streams:
+            try:
+                stream.put_nowait(payload)
+            except queue.Full:
+                # A client that stopped reading loses notifications rather
+                # than stalling the hunt thread that produced them.
+                pass
+
+    def close(self) -> None:
+        with self._lock:
+            streams, self._streams = list(self._streams), []
+        for stream in streams:
+            try:
+                stream.put_nowait(None)
+            except queue.Full:
+                pass
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """One MCP endpoint: POST to call, GET to stream, DELETE to end."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "evilwaf-mcp"
+    sys_version = ""
+
+    # Set on the server instance by serve_http.
+    mcp: EvilWAFMCPServer
+    token: str
+    hub: NotificationHub
+    allowed_origins: Tuple[str, ...]
+
+    # -------------------------------------------------------------- helpers
+    def _reject(self, code: int, message: str) -> None:
+        body = json.dumps({"error": message}).encode()
+        self.send_response(code)
+        if code == 401:
+            self.send_header("WWW-Authenticate", 'Bearer realm="evilwaf-mcp"')
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        """Constant-time bearer check, then Origin.
+
+        Both are required for every method. An unauthenticated listener would
+        hand a scanner to anything that can reach the port.
+        """
+        header = self.headers.get("Authorization", "")
+        scheme, _, presented = header.partition(" ")
+        if scheme.lower() != "bearer" or not presented:
+            self._reject(401, "missing bearer token")
+            return False
+        if not secrets.compare_digest(presented, self.server.token):  # type: ignore[attr-defined]
+            self._reject(401, "invalid bearer token")
+            return False
+
+        origin = self.headers.get("Origin")
+        if origin is not None and not self._origin_allowed(origin):
+            # A browser on another site can reach a loopback port; without
+            # this check it could drive the scanner via DNS rebinding.
+            self._reject(403, f"origin {origin!r} is not allowed")
+            return False
+        return True
+
+    def _origin_allowed(self, origin: str) -> bool:
+        allowed: Tuple[str, ...] = self.server.allowed_origins  # type: ignore[attr-defined]
+        if origin in allowed:
+            return True
+        if "*" in allowed:
+            return True
+        host = urlsplit(origin).hostname or ""
+        return bool(host) and is_loopback(host) and not allowed
+
+    def _wrong_path(self) -> bool:
+        if urlsplit(self.path).path.rstrip("/") in ("", MCP_PATH):
+            return False
+        self._reject(404, f"unknown path; POST to {MCP_PATH}")
+        return True
+
+    # ----------------------------------------------------------------- POST
+    def do_POST(self) -> None:
+        if self._wrong_path() or not self._authorized():
+            return
+
+        accept = self.headers.get("Accept", "application/json")
+        if "application/json" not in accept and "*/*" not in accept:
+            self._reject(406, "Accept must include application/json")
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            self._reject(400, "invalid Content-Length")
+            return
+        if length > MAX_BODY_BYTES:
+            self._reject(413, f"body exceeds {MAX_BODY_BYTES} bytes")
+            return
+
+        raw = self.rfile.read(length) if length else b""
+        try:
+            message = json.loads(raw or b"null")
+        except json.JSONDecodeError as exc:
+            self._respond_json(
+                _error_response(None, PARSE_ERROR, f"invalid JSON: {exc}")
+            )
+            return
+        if not isinstance(message, dict):
+            self._respond_json(
+                _error_response(None, PARSE_ERROR, "expected a JSON-RPC object")
+            )
+            return
+
+        response = self.server.mcp.handle_message(message)  # type: ignore[attr-defined]
+        if response is None:
+            # A notification: acknowledged with no body, per JSON-RPC.
+            self.send_response(202)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self._respond_json(response)
+
+    def _respond_json(self, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, default=str).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ------------------------------------------------------------------ GET
+    def do_GET(self) -> None:
+        if self._wrong_path() or not self._authorized():
+            return
+        if "text/event-stream" not in self.headers.get("Accept", ""):
+            self._reject(406, "GET requires Accept: text/event-stream")
+            return
+
+        stream = self.server.hub.subscribe()  # type: ignore[attr-defined]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        try:
+            while True:
+                try:
+                    payload = stream.get(timeout=1.0)
+                except queue.Empty:
+                    # A comment frame keeps intermediaries from timing the
+                    # idle stream out.
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+                    continue
+                if payload is None:
+                    return
+                frame = f"data: {json.dumps(payload, default=str)}\n\n"
+                self.wfile.write(frame.encode())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+        finally:
+            self.server.hub.unsubscribe(stream)  # type: ignore[attr-defined]
+
+    # --------------------------------------------------------------- DELETE
+    def do_DELETE(self) -> None:
+        if self._wrong_path() or not self._authorized():
+            return
+        closed = self.server.mcp.close()  # type: ignore[attr-defined]
+        self._respond_json({"closed": closed})
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        sys.stderr.write("evilwaf-mcp: %s\n" % (fmt % args))
+
+
+class MCPHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(
+        self,
+        address: Tuple[str, int],
+        mcp: EvilWAFMCPServer,
+        token: str,
+        hub: NotificationHub,
+        allowed_origins: Tuple[str, ...] = (),
+    ) -> None:
+        super().__init__(address, _Handler)
+        self.mcp = mcp
+        self.token = token
+        self.hub = hub
+        self.allowed_origins = allowed_origins
+
+
+def build_http_server(
+    host: str,
+    port: int,
+    scope: Any,
+    token: Optional[str] = None,
+    allowed_origins: Tuple[str, ...] = (),
+    allow_remote: bool = False,
+) -> Tuple[MCPHTTPServer, str]:
+    """Create the listener. Raises ValueError for a refused bind."""
+    if not is_loopback(host) and not allow_remote:
+        raise ValueError(
+            f"refusing to bind {host!r}: an HTTP-reachable EvilWAF is an "
+            "HTTP-reachable scanner. Pass --allow-remote to override, and "
+            "only behind your own authentication."
+        )
+    hub = NotificationHub()
+    mcp = EvilWAFMCPServer(scope, notification_sink=hub.publish)
+    resolved = token or generate_token()
+    return MCPHTTPServer((host, port), mcp, resolved, hub, allowed_origins), resolved
+
+
+def serve_http(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    scope: Any = None,
+    token: Optional[str] = None,
+    allowed_origins: Tuple[str, ...] = (),
+    allow_remote: bool = False,
+    stderr: Any = None,
+) -> int:
+    """Run the HTTP transport until interrupted."""
+    err = stderr if stderr is not None else sys.stderr
+    try:
+        server, resolved = build_http_server(
+            host, port, scope, token, allowed_origins, allow_remote
+        )
+    except ValueError as exc:
+        err.write(f"evilwaf-mcp: {exc}\n")
+        return 2
+
+    bound_host = str(server.server_address[0])
+    bound_port = server.server_address[1]
+    # The token goes to stderr, never stdout: stdout is a protocol stream for
+    # the stdio transport and must stay machine-readable.
+    err.write(
+        f"evilwaf-mcp: listening on http://{bound_host}:{bound_port}{MCP_PATH}\n"
+        f"evilwaf-mcp: bearer token: {resolved}\n"
+    )
+    if not is_loopback(bound_host):
+        err.write(
+            "evilwaf-mcp: WARNING: bound a non-loopback address; anything that "
+            "can reach this port and holds the token can drive the scanner.\n"
+        )
+    err.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.hub.close()
+        server.mcp.close()
+        server.server_close()
+    return 0

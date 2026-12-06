@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "evilwaf"
+version = "2.4.1"
+description = "Transparent MITM proxy for authorized WAF bypass testing, with an MCP server interface"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE.md"]
+keywords = ["waf", "security", "proxy", "mitm", "pentest", "mcp"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Information Technology",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+]
+# Read from requirements.in so the ranges have exactly one source of truth.
+# requirements.lock stays the reproducible install path; see docs/MCP_SERVER.md.
+dynamic = ["dependencies"]
+
+[project.scripts]
+evilwaf = "evilwaf:main"
+evilwaf-mcp = "core.mcp_server:main"
+
+[project.urls]
+Homepage = "https://github.com/mkilijanek/evilwaf"
+Issues = "https://github.com/mkilijanek/evilwaf/issues"
+
+[tool.setuptools]
+# evilwaf.py is a top-level module, not a package.
+py-modules = ["evilwaf"]
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.in"] }
+
+[tool.setuptools.packages.find]
+include = ["core*", "chemistry*"]
+exclude = ["tests*", "benchmarks*", "docs*", "scripts*"]
+
+[tool.setuptools.package-data]
+# chemistry/origin_server_ip.py reads these at import time via _load_lines and
+# _load_json, so an install without them fails on import, not at first use.
+chemistry = ["data/*.txt", "data/*.json"]
