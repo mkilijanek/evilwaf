@@ -7,7 +7,7 @@
 # CI runs 'scripts/compile-lockfile.sh --check', which recompiles without
 # --upgrade and fails if the result differs from the committed file.
 #
-aioquic==1.9.2
+aioquic==1.9.3
     # via -r requirements.in
 anyio==4.16.0
     # via httpx
