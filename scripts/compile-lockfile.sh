@@ -34,6 +34,16 @@ compile() {
   local out="$1" mode="${2:-keep}" args=() pins
   [ "$mode" = "upgrade" ] && args+=(--upgrade)
   pins=$(mktemp)
+  # uv only honours pins that are already in --output-file: --upgrade is
+  # documented as "ignoring pinned versions in any existing output file", so
+  # without it uv reuses them. Compiling into the fresh mktemp therefore gave
+  # keep mode nothing to keep, and every --check re-resolved to the latest
+  # allowed version -- turning CI red the moment any transitive dependency
+  # published a release, with no change to this repository. Seed the file so
+  # keep mode actually keeps.
+  if [ "$mode" = "keep" ] && [ -f "$LOCKFILE" ]; then
+    cat "$LOCKFILE" > "$pins"
+  fi
   # uv writes the output file atomically, so it needs a real path, not a pipe.
   uv pip compile --no-header --quiet --python-version "$PYTHON_VERSION" \
     "${args[@]}" --output-file "$pins" "$SOURCE"
