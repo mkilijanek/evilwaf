@@ -1,0 +1,144 @@
+# EvilWAF MCP Server
+
+`core/mcp_server.py` exposes EvilWAF's proxy, WAF-detection, origin-recon and
+rotation subsystems as [Model Context Protocol](https://modelcontextprotocol.io)
+tools over the **stdio** transport.
+
+It is implemented against the Python standard library only, so adding it does
+not change `requirements.lock`, the `pip-audit` surface, or the 100% coverage
+gate.
+
+## Authorized Use Only
+
+EvilWAF generates active traffic against a target. When it is driven by a model
+instead of a human at a shell, "only test what you are authorized to test"
+cannot rely on operator discipline per command. So the server enforces it:
+
+- Every tool that touches the network resolves its target through
+  `core/mcp_scope.py` **before** doing any work.
+- The scope is **empty by default**. An unconfigured server cannot probe
+  anything — every traffic-generating tool refuses.
+- `proxy_start` scopes `override_ip` as well as `target`, so origin-direct
+  testing cannot be used to reach a host outside the authorized set.
+
+Scope refusals are authorization boundaries. They are returned as tool errors
+and should not be retried.
+
+## Configuring Scope
+
+Supply the hosts you are explicitly authorized to test via either variable
+(both may be set; entries merge):
+
+```bash
+# Inline, comma- or newline-separated
+export EVILWAF_MCP_ALLOWED_TARGETS="app.example.com,*.staging.example.com,10.0.0.0/8"
+
+# Or from a file (one entry per line, '#' comments allowed)
+export EVILWAF_MCP_SCOPE_FILE=/etc/evilwaf/engagement-scope.txt
+```
+
+Entry forms:
+
+| Form | Matches |
+| --- | --- |
+| `example.com` | that host exactly |
+| `*.example.com` | any subdomain, **not** the apex |
+| `.example.com` | the apex **and** any subdomain |
+| `10.0.0.0/8`, `fd00::/8` | any address inside the network |
+| `127.0.0.1`, `fd00::1` | that address exactly |
+
+Hostnames are compared case-insensitively with the trailing dot stripped.
+Bare IPv6 literals are recognised before URL parsing, so `fd00::1` is not
+silently truncated to `fd00`.
+
+## Running
+
+```bash
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com \
+  python3 -m core.mcp_server
+```
+
+The server reads newline-delimited JSON-RPC 2.0 on stdin and writes responses
+on stdout. It starts with no scope rather than refusing to boot, and warns on
+stderr so the condition is visible in client logs.
+
+### Claude Code / MCP client registration
+
+```json
+{
+  "mcpServers": {
+    "evilwaf": {
+      "command": "python3",
+      "args": ["-m", "core.mcp_server"],
+      "cwd": "/path/to/evilwaf",
+      "env": {
+        "EVILWAF_MCP_ALLOWED_TARGETS": "app.example.com,*.staging.example.com"
+      }
+    }
+  }
+}
+```
+
+Run it from a virtualenv that has `requirements.lock` installed; the proxy,
+detector and recon tools import the project's runtime dependencies lazily on
+first use.
+
+## Tools
+
+| Tool | Network | Purpose |
+| --- | --- | --- |
+| `scope_describe` | no | Report the authorization scope; optionally test one target against it. |
+| `proxy_start` | yes | Start the intercepting proxy, return its listen address. One session at a time. |
+| `proxy_stop` | no | Stop the session and release the socket. |
+| `proxy_status` | no | Running state, listen address, HTTPS interception counters. |
+| `proxy_get_records` | no | Captured request/response records with pass/block verdicts. |
+| `proxy_get_metrics` | no | Uptime, totals, pass/block rates, spool state. |
+| `proxy_clear_records` | no | Drop in-memory records between test phases. |
+| `proxy_export_ca` | no | Write the MITM CA so the client under test can trust it. |
+| `waf_detect` | yes | Fingerprint the WAF from one HTTP response. |
+| `waf_list_signatures` | no | List or describe known WAF signatures. |
+| `origin_hunt` | yes | Run all origin-IP scanners and rank candidates. Fans out many requests; can exceed a minute. |
+| `rotation_status` | yes | Tor reachability, TLS and TCP profile state. |
+| `rotation_rotate` | yes | Rotate the Tor circuit, TLS fingerprint or TCP options profile. |
+
+Each tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`,
+`openWorldHint`) so clients can gate the mutating and outbound ones.
+
+### Ephemeral proxy ports
+
+`proxy_start` accepts `listen_port: 0` to let the OS choose a free port; the
+returned `listen_address` reports the port actually bound. Prefer this over a
+fixed port when several sessions or test runs may overlap.
+
+## Typical Flow
+
+1. `scope_describe` — confirm what is in scope before anything else.
+2. `waf_detect` — identify the WAF in front of the target.
+3. `proxy_start` with `listen_port: 0` — note the `listen_address`.
+4. `proxy_export_ca` and trust the CA if the client under test uses HTTPS.
+5. Drive the tool under test through the proxy.
+6. `proxy_get_records` / `proxy_get_metrics` — read the pass/block picture.
+7. `rotation_rotate` if the WAF starts rate-limiting.
+8. `proxy_stop`.
+
+## Architecture Notes
+
+- `EvilWAFMCPServer.handle_message(dict) -> Optional[dict]` is transport-free,
+  which is what makes the server unit-testable without pipes. `serve()` is the
+  only part that touches stdio.
+- Heavy subsystems (`requests`, `chemistry.*`, `core.interceptor`) are imported
+  inside tool implementations, so a missing optional dependency degrades one
+  tool instead of preventing the server from starting.
+- The proxy session is a single guarded instance; `proxy_start` refuses while
+  one is running rather than silently leaking a listener.
+- Tool failures are returned as MCP tool errors (`isError: true`) with the
+  message in `structuredContent.error`; protocol-level faults use JSON-RPC
+  error objects.
+
+## Tests
+
+```bash
+python3 -m unittest tests.test_mcp_scope tests.test_mcp_server -v
+```
+
+Both modules are held at 100% statement coverage by the main CI gate.

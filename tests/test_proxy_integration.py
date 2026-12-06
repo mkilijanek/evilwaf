@@ -91,11 +91,11 @@ class ProxyIntegrationTest(unittest.TestCase):
         t.start()
 
         with mock.patch.object(i, "TorRotator", _DummyTor):
-            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=18080, intercept_https=False)
+            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=0, intercept_https=False)
             proxy.start()
 
         try:
-            s = socket.create_connection(("127.0.0.1", 18080), timeout=2)
+            s = socket.create_connection(("127.0.0.1", proxy._port), timeout=2)
             req = (
                 f"GET http://127.0.0.1:{target.server_port}/ HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{target.server_port}\r\n"
@@ -115,11 +115,11 @@ class ProxyIntegrationTest(unittest.TestCase):
     def test_connect_tunnel_flow_no_intercept(self):
         echo = _EchoServer()
         with mock.patch.object(i, "TorRotator", _DummyTor):
-            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=18081, intercept_https=False)
+            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=0, intercept_https=False)
             proxy.start()
 
         try:
-            s = socket.create_connection(("127.0.0.1", 18081), timeout=2)
+            s = socket.create_connection(("127.0.0.1", proxy._port), timeout=2)
             req = (
                 f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\n"
                 f"Host: 127.0.0.1:{echo.port}\r\n\r\n"
@@ -139,7 +139,7 @@ class ProxyIntegrationTest(unittest.TestCase):
         echo = _EchoServer()
 
         with mock.patch.object(i, "TorRotator", _DummyTor):
-            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=18082, intercept_https=True)
+            proxy = i.Interceptor(listen_host="127.0.0.1", listen_port=0, intercept_https=True)
 
         class _TLSMock:
             def close(self):
@@ -154,7 +154,7 @@ class ProxyIntegrationTest(unittest.TestCase):
             })
             proxy.start()
             try:
-                s = socket.create_connection(("127.0.0.1", 18082), timeout=2)
+                s = socket.create_connection(("127.0.0.1", proxy._port), timeout=2)
                 s.sendall(f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
                 resp = s.recv(1024)
                 self.assertIn(b"200", resp)
@@ -164,12 +164,12 @@ class ProxyIntegrationTest(unittest.TestCase):
 
         # fallback when handshake fails
         with mock.patch.object(i, "TorRotator", _DummyTor):
-            proxy2 = i.Interceptor(listen_host="127.0.0.1", listen_port=18083, intercept_https=True)
+            proxy2 = i.Interceptor(listen_host="127.0.0.1", listen_port=0, intercept_https=True)
         proxy2._handshaker.perform = mock.Mock(return_value={"success": False, "error": "x"})
         with mock.patch.object(proxy2, "_create_upstream_connection", wraps=proxy2._create_upstream_connection) as cconn:
             proxy2.start()
             try:
-                s = socket.create_connection(("127.0.0.1", 18083), timeout=2)
+                s = socket.create_connection(("127.0.0.1", proxy2._port), timeout=2)
                 s.sendall(f"CONNECT 127.0.0.1:{echo.port} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
                 _ = s.recv(1024)
                 s.close()

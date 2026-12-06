@@ -53,11 +53,11 @@ jobs:
 
       - name: Format check (Black)
         run: |
-          black --check core/models.py core/pipeline.py
+          black --check core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py
 
       - name: Type check (Mypy)
         run: |
-          mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py
+          mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py
           mypy --strict --ignore-missing-imports benchmarks/proxy_benchmark.py benchmarks/check_budgets.py
           mypy --follow-imports=skip --ignore-missing-imports \
             --check-untyped-defs \
@@ -90,7 +90,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.lock
-          pip install pip-audit==2.8.0
+          pip install -r requirements-dev.txt
 
       - name: Audit Python dependencies
         run: |
