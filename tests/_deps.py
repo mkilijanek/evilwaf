@@ -1,14 +1,28 @@
+import os
 import sys
 import types
 
+from tls_client_identifiers import SUPPORTED_CLIENT_IDENTIFIERS
+
+USE_REAL_DEPS_ENV = "EVILWAF_REAL_DEPS"
+
 
 def install_dependency_stubs():
+    if os.environ.get(USE_REAL_DEPS_ENV) == "1":
+        return
+
     if "tls_client" not in sys.modules:
         tls_client = types.ModuleType("tls_client")
 
         class DummySession:
-            def __init__(self, *args, **kwargs):
-                pass
+            def __init__(self, *args, client_identifier="chrome_120", **kwargs):
+                if (
+                    client_identifier is not None
+                    and client_identifier not in SUPPORTED_CLIENT_IDENTIFIERS
+                ):
+                    raise ValueError(
+                        f"unsupported client_identifier: {client_identifier!r}"
+                    )
 
         tls_client.Session = DummySession
         sys.modules["tls_client"] = tls_client
