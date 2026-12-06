@@ -115,8 +115,6 @@ class InterceptorH2Test(unittest.TestCase):
             callbacks=callbacks,
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=records,
-            records_lock=threading.Lock(),
             is_waf_block=lambda code: code == 403,
             record_sink=sink,
         )
@@ -153,9 +151,8 @@ class InterceptorH2Test(unittest.TestCase):
             callbacks=callbacks,
             magic=magic,
             advisor=advisor,
-            records_list=records,
-            records_lock=threading.Lock(),
             is_waf_block=lambda code: code == 403,
+            record_sink=mock.Mock(),
         )
 
         req_raw = b"GET /a HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
@@ -196,9 +193,8 @@ class InterceptorH2Test(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda x: False,
+            record_sink=mock.Mock(),
         )
 
         with mock.patch.object(i.select, "select", side_effect=[([c, s], [], []), Exception("stop")]):
@@ -293,9 +289,8 @@ class InterceptorH2Test(unittest.TestCase):
             callbacks={"record": None, "request": None, "response": None},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
 
         with mock.patch("core.interceptor.h2", fake_h2, create=True):

@@ -6,6 +6,7 @@ from _deps import install_dependency_stubs
 install_dependency_stubs()
 
 import core.interceptor as i
+from core.record_store import RecordStore
 
 
 class InterceptorStartStopTest(unittest.TestCase):
@@ -17,8 +18,7 @@ class InterceptorStartStopTest(unittest.TestCase):
         inter._server = None
         inter._thread = None
         inter.ca = mock.Mock()
-        inter._records = []
-        inter._records_lock = i.threading.Lock()
+        inter._record_store = RecordStore(record_limit=1000)
         inter._callbacks = {"request": None, "response": None, "record": None}
         inter.intercept_https = False
         inter._create_upstream_connection = mock.Mock()
@@ -40,8 +40,10 @@ class InterceptorStartStopTest(unittest.TestCase):
         inter = i.Interceptor.__new__(i.Interceptor)
         inter._running = True
         inter._server = None
+        inter._record_store = RecordStore(record_limit=1000)
         inter.ca = mock.Mock()
         inter.stop()
+        self.assertFalse(inter._running)
         inter.ca.cleanup.assert_called_once()
 
 

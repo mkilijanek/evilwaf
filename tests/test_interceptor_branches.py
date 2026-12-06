@@ -20,9 +20,8 @@ class InterceptorBranchesTest(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
 
         hc = mock.Mock()
@@ -51,9 +50,8 @@ class InterceptorBranchesTest(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
 
         # no request raw
@@ -81,9 +79,8 @@ class InterceptorBranchesTest(unittest.TestCase):
             callbacks=callbacks,
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
         h.magic.apply.return_value = {"tcp": {}, "tor": {}}
 

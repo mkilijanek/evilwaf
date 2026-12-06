@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.request import Request, urlopen
 
 import dns.query
@@ -61,13 +61,77 @@ def _hardened_tls_client_context() -> ssl.SSLContext:
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.load_default_certs()
-    tls_version = getattr(ssl, "TLSVersion", None)
-    if tls_version is not None:
-        ctx.minimum_version = tls_version.TLSv1_2
-    # Runtime fallback compatibility for environments without TLSVersion enum.
-    ctx.options |= getattr(ssl, "OP_NO_TLSv1", 0)
-    ctx.options |= getattr(ssl, "OP_NO_TLSv1_1", 0)
+    # minimum_version is the supported way to set a floor. The OP_NO_TLSv1*
+    # options this replaces are deprecated, and were belt-and-braces for an
+    # ssl module without TLSVersion - which has existed since 3.7, well below
+    # this project's floor. When those options stop taking effect, code
+    # relying on them loses its floor silently; an explicit minimum cannot.
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     return ctx
+
+
+class VerificationGrade(Enum):
+    """How strong the evidence is that an IP is really the origin.
+
+    "This IP served the target's content" does not prove "this IP is the
+    origin": it could be another CDN node, a shared host or a caching layer.
+    Collapsing that into a single bool forced callers to either over-trust a
+    content match or discard the signal entirely.
+    """
+
+    UNVERIFIED = "unverified"
+    CONTENT_MATCH = "content_match"
+    CERT_MATCH = "cert_match"
+    CONFIRMED = "confirmed"
+
+    @property
+    def rank(self) -> int:
+        return _VERIFICATION_RANK[self]
+
+    @property
+    def is_verified(self) -> bool:
+        """True for any grade carrying positive evidence."""
+        return self is not VerificationGrade.UNVERIFIED
+
+    @classmethod
+    def from_checks(cls, cert_ok: bool, http_ok: bool) -> "VerificationGrade":
+        if cert_ok and http_ok:
+            return cls.CONFIRMED
+        if cert_ok:
+            # A certificate covering the domain is the stronger single signal:
+            # it is bound to the name, where content can be served by any
+            # cache or shared host fronting it.
+            return cls.CERT_MATCH
+        if http_ok:
+            return cls.CONTENT_MATCH
+        return cls.UNVERIFIED
+
+    @property
+    def summary(self) -> str:
+        return _VERIFICATION_SUMMARY[self]
+
+
+_VERIFICATION_RANK: dict[VerificationGrade, int] = {
+    VerificationGrade.UNVERIFIED: 0,
+    VerificationGrade.CONTENT_MATCH: 1,
+    VerificationGrade.CERT_MATCH: 2,
+    VerificationGrade.CONFIRMED: 3,
+}
+
+_VERIFICATION_SUMMARY: dict[VerificationGrade, str] = {
+    VerificationGrade.UNVERIFIED: "no direct evidence this IP serves the target",
+    VerificationGrade.CONTENT_MATCH: (
+        "served the target's content, which a CDN node, shared host or cache "
+        "can also do"
+    ),
+    VerificationGrade.CERT_MATCH: (
+        "presented a certificate covering the target domain"
+    ),
+    VerificationGrade.CONFIRMED: (
+        "presented a certificate covering the target domain and served its "
+        "content"
+    ),
+}
 
 
 class ConfidenceLevel(Enum):
@@ -142,7 +206,7 @@ class OriginResult:
     details: dict            = field(default_factory=dict)
     timestamp: float         = field(default_factory=time.monotonic)
     waf_vendor: WAFVendor    = WAFVendor.UNKNOWN
-    verified: bool           = False
+    verification: VerificationGrade = VerificationGrade.UNVERIFIED
     cert_verified: bool      = False
     http_verified: bool      = False
     cross_source_count: int  = 1
@@ -151,6 +215,26 @@ class OriginResult:
     country: Optional[str]   = None
     ports: list[int]         = field(default_factory=list)
     hostnames: list[str]     = field(default_factory=list)
+
+    @property
+    def verified(self) -> bool:
+        """Any positive evidence. Derived, so it cannot drift from the grade.
+
+        Kept because callers and the JSON report still ask this question; use
+        `verification` when the strength of the evidence matters.
+        """
+        return self.verification.is_verified
+
+    def record_verification(self, cert_ok: bool, http_ok: bool) -> VerificationGrade:
+        """Store the outcome of a verification attempt.
+
+        These three attributes were previously assigned as a triple at four
+        separate call sites, which is how they could fall out of step.
+        """
+        self.cert_verified = cert_ok
+        self.http_verified = http_ok
+        self.verification = VerificationGrade.from_checks(cert_ok, http_ok)
+        return self.verification
 
     def __hash__(self) -> int:
         return hash(self.ip)
@@ -181,12 +265,13 @@ class ReconReport:
             if result.confidence > ex.confidence:
                 ex.confidence = result.confidence
             ex.details.update(result.details)
-            if result.verified:
-                ex.verified = True
-            if result.cert_verified:
-                ex.cert_verified = True
-            if result.http_verified:
-                ex.http_verified = True
+            # Merge the underlying checks and re-derive the grade, so the
+            # grade can never disagree with the flags it is computed from.
+            if result.cert_verified or result.http_verified:
+                ex.record_verification(
+                    ex.cert_verified or result.cert_verified,
+                    ex.http_verified or result.http_verified,
+                )
             if result.asn and not ex.asn:
                 ex.asn = result.asn
             if result.org and not ex.org:
@@ -200,8 +285,17 @@ class ReconReport:
 
     def _update_best(self) -> None:
         if self.origin_candidates:
-            pool = [r for r in self.origin_candidates if r.verified] or self.origin_candidates
-            self.best_candidate = max(pool, key=lambda r: (r.confidence, r.cross_source_count))
+            # Rank on evidence strength first. The previous pool filter treated
+            # every verified candidate alike, so a bare content match could
+            # outrank a certificate match on confidence alone.
+            self.best_candidate = max(
+                self.origin_candidates,
+                key=lambda r: (
+                    r.verification.rank,
+                    r.confidence,
+                    r.cross_source_count,
+                ),
+            )
 
     def get_cross_source_ips(self, min_sources: int = 2) -> list[OriginResult]:
         return [r for r in self.origin_candidates if r.cross_source_count >= min_sources]
@@ -210,7 +304,11 @@ class ReconReport:
     def sorted_candidates(self) -> list[OriginResult]:
         return sorted(
             self.origin_candidates,
-            key=lambda r: (r.confidence, r.cross_source_count),
+            key=lambda r: (
+                r.verification.rank,
+                r.confidence,
+                r.cross_source_count,
+            ),
             reverse=True,
         )
 
@@ -277,6 +375,136 @@ def _resolve_hostname(hostname: str) -> Optional[str]:
         return None
 
 
+def _san_entries(cert: Optional[Mapping[str, Any]]) -> list[Tuple[str, str]]:
+    """Return a certificate's subjectAltName entries as (type, value) pairs.
+
+    ``ssl.getpeercert()`` types its values loosely, so the raw mapping can
+    hand back a bare string for this key; unpacking that would iterate
+    characters instead of pairs. Narrow it here and skip anything that is not
+    a two-element pair of strings. ``None`` (no peer certificate) yields [].
+    """
+    if not cert:
+        return []
+    raw = cert.get("subjectAltName") or ()
+    if isinstance(raw, str):
+        return []
+    entries: list[Tuple[str, str]] = []
+    for entry in raw:
+        if (
+            isinstance(entry, (tuple, list))
+            and len(entry) == 2
+            and isinstance(entry[0], str)
+            and isinstance(entry[1], str)
+        ):
+            entries.append((entry[0], entry[1]))
+    return entries
+
+
+def _normalize_dns_name(value: str) -> str:
+    """Lower-case a DNS name and drop surrounding space and the root dot."""
+    return value.strip().rstrip(".").lower()
+
+
+def _is_subdomain_of(hostname: str, domain: str) -> bool:
+    """True when hostname is domain itself or a label-wise subdomain of it.
+
+    Plain containment ("domain in hostname") and bare endswith both accept
+    attacker-registrable lookalikes: "example.com.evil.net", "notexample.com"
+    and "example.community" all contain or end with "example.com" while
+    belonging to someone else.
+    """
+    host = _normalize_dns_name(hostname).removeprefix("*.")
+    dom = _normalize_dns_name(domain)
+    if not host or not dom:
+        return False
+    return host == dom or host.endswith("." + dom)
+
+
+def _subdomain_prefix(hostname: str, domain: str) -> str:
+    """Return the labels of hostname below domain, or "" if there are none.
+
+    "" is returned both for the apex and for anything outside the domain, so
+    callers can treat a falsy result as "nothing to enumerate". Slicing by
+    length rather than str.replace matters: replace is unanchored and global,
+    so it mangled names that merely contained the domain.
+    """
+    host = _normalize_dns_name(hostname).removeprefix("*.")
+    dom = _normalize_dns_name(domain)
+    if not _is_subdomain_of(host, dom) or host == dom:
+        return ""
+    return host[: -(len(dom) + 1)]
+
+
+def _entry_hostnames(entry: Any) -> list[str]:
+    """Extract candidate hostnames from one enumeration feed entry.
+
+    The feeds disagree on shape. Most return objects, but jldc.me and
+    sonar.omnisint.io return bare JSON strings, and crt.sh packs several
+    names into a single newline-separated "name_value". Previously a bare
+    string reached entry.get() and raised AttributeError, which the caller
+    caught by abandoning the whole response for its regex fallback.
+    """
+    if isinstance(entry, str):
+        raw: Any = entry
+    elif isinstance(entry, Mapping):
+        raw = (
+            entry.get("name_value")
+            or entry.get("subdomain")
+            or entry.get("hostname")
+            or entry.get("domain")
+            or ""
+        )
+    else:
+        return []
+    if not isinstance(raw, str):
+        return []
+    return [line for line in (part.strip() for part in raw.splitlines()) if line]
+
+
+def _san_covers_domain(san_value: str, domain: str) -> bool:
+    """Report whether a DNS SAN entry covers ``domain``.
+
+    Matching is per-label, as RFC 6125 section 6.4.3 requires:
+
+    * an exact name matches only itself;
+    * a leftmost ``*.`` wildcard matches exactly one additional label, so
+      ``*.example.com`` covers ``a.example.com`` but neither the apex
+      ``example.com`` nor the deeper ``deep.a.example.com``;
+    * a wildcard anywhere other than the leftmost label, or a partial
+      wildcard such as ``*example.com``, matches nothing.
+
+    Comparison is case-insensitive and ignores a trailing root dot.
+
+    The naive form this replaces was ``domain.endswith(san.lstrip("*."))``,
+    which has no notion of label boundaries: a certificate for
+    ``example.com`` matched the unrelated domain ``notexample.com``.
+    """
+    san = _normalize_dns_name(san_value)
+    dom = _normalize_dns_name(domain)
+    if not san or not dom:
+        return False
+
+    if "*" not in san:
+        return san == dom
+
+    # Only a leftmost "*." wildcard is valid; "*" must be the whole label.
+    if not san.startswith("*.") or "*" in san[2:]:
+        return False
+
+    base = san[2:]
+    if not base or "." not in base:
+        # Refuse "*." and single-label bases such as "*.com": far too broad.
+        return False
+
+    suffix = "." + base
+    if not dom.endswith(suffix):
+        return False
+
+    # Exactly one label may stand in for the wildcard.
+    left = dom[: -len(suffix)]
+    return bool(left) and "." not in left
+
+
 class IPEnricher:
     _IPINFO     = "https://ipinfo.io/{ip}/json"
     _INTERNETDB = "https://internetdb.shodan.io/{ip}"
@@ -320,11 +548,11 @@ class OriginVerifier:
                 server_hostname=self.domain,
             ) as sock:
                 cert = sock.getpeercert()
-                for san_type, san_value in cert.get("subjectAltName", []):
-                    if san_type == "DNS":
-                        clean = san_value.lstrip("*.")
-                        if self.domain.endswith(clean) or self.domain == clean:
-                            return True
+                for san_type, san_value in _san_entries(cert):
+                    if san_type == "DNS" and _san_covers_domain(
+                        san_value, self.domain
+                    ):
+                        return True
         except Exception:
             pass
         return False
@@ -505,9 +733,8 @@ class SSLCertificateScanner:
                     if isinstance(names, str):
                         names = names.splitlines()
                     for n in names:
-                        n = n.strip().lstrip("*.")
-                        if self.domain in n:
-                            subs.append(n)
+                        if _is_subdomain_of(n, self.domain):
+                            subs.append(_normalize_dns_name(n).removeprefix("*."))
         except Exception:
             subs.extend(re.findall(rf"([a-zA-Z0-9_\-\.]+\.{re.escape(self.domain)})", response))
         return list(set(subs))
@@ -520,9 +747,13 @@ class SSLCertificateScanner:
                 server_hostname=self.domain,
             ) as s:
                 cert = s.getpeercert()
-                for _, san_val in cert.get("subjectAltName", []):
-                    clean = san_val.lstrip("*.")
-                    if self.domain.endswith(clean) or self.domain == clean:
+                # Only DNS entries can cover a domain name. This previously
+                # compared every entry type, so an "IP Address" SAN was
+                # matched against self.domain as though it were a hostname.
+                for san_type, san_val in _san_entries(cert):
+                    if san_type == "DNS" and _san_covers_domain(
+                        san_val, self.domain
+                    ):
                         return True
         except Exception:
             pass
@@ -583,7 +814,9 @@ class SubdomainEnumerator:
         self.domain = domain
 
     def _resolve(self, subdomain: str) -> Optional[OriginResult]:
-        fqdn = f"{subdomain}.{self.domain}" if not subdomain.endswith(self.domain) else subdomain
+        # endswith() here accepted "notexample.com" as already-qualified and
+        # resolved it untouched, sending a probe outside the target domain.
+        fqdn = subdomain if _is_subdomain_of(subdomain, self.domain) else f"{subdomain}.{self.domain}"
         try:
             ip = socket.gethostbyname(fqdn)
             is_waf, _ = _is_waf_ip(ip)
@@ -602,22 +835,19 @@ class SubdomainEnumerator:
         subs: list[str] = []
         try:
             data = json.loads(response)
+            entries: list[Any] = []
             if isinstance(data, list):
-                for entry in data:
-                    name = (entry.get("name_value") or entry.get("subdomain")
-                            or entry.get("hostname") or "")
-                    if isinstance(name, str) and self.domain in name:
-                        clean  = name.strip().lstrip("*.")
-                        prefix = clean.replace(f".{self.domain}", "").replace(self.domain, "")
-                        if prefix:
-                            subs.append(prefix)
+                entries = list(data)
             elif isinstance(data, dict):
                 for key in ("subdomains", "passive_dns", "data"):
-                    for entry in data.get(key, []):
-                        hostname = (entry.get("hostname") or entry.get("domain") or
-                                    (entry if isinstance(entry, str) else ""))
-                        if self.domain in hostname:
-                            subs.append(hostname.replace(f".{self.domain}", ""))
+                    value = data.get(key)
+                    if isinstance(value, list):
+                        entries.extend(value)
+            for entry in entries:
+                for name in _entry_hostnames(entry):
+                    prefix = _subdomain_prefix(name, self.domain)
+                    if prefix:
+                        subs.append(prefix)
         except Exception:
             subs.extend(re.findall(rf"([a-zA-Z0-9_\-]+)\.{re.escape(self.domain)}", response))
         return subs
@@ -1149,9 +1379,7 @@ class CrossSourceCorrelator:
                         continue
                     ok, cert_ok, http_ok = vr
                     c = newly_verified[i]
-                    c.verified      = ok
-                    c.cert_verified = cert_ok
-                    c.http_verified = http_ok
+                    c.record_verification(cert_ok, http_ok)
                     if ok:
                         bonus = 0.0
                         if cert_ok:
@@ -1175,6 +1403,7 @@ class OriginServerIPHunter:
         manual_ip: Optional[str] = None,
         scanner_concurrency: int = 4,
         scanner_timeout: float = 90.0,
+        progress_callback: Optional[Callable[[dict], None]] = None,
     ):
         self.domain            = domain.lower().strip()
         self._verify           = verify
@@ -1183,6 +1412,11 @@ class OriginServerIPHunter:
         self._manual_ip        = manual_ip
         self._scanner_concurrency = max(1, scanner_concurrency)
         self._scanner_timeout = max(5.0, scanner_timeout)
+        # Called as each scanner settles. A hunt runs ten scanners with a 90s
+        # default timeout each, so a caller with no progress signal cannot
+        # tell a slow run from a hung one.
+        self._progress_callback = progress_callback
+        self._scanners_done     = 0
         self._report           = ReconReport(target=self.domain)
         self._verifier         = OriginVerifier(self.domain)
         self._enricher         = IPEnricher()
@@ -1201,6 +1435,33 @@ class OriginServerIPHunter:
             CensysScanner(self.domain),
         ]
 
+    @property
+    def scanners_total(self) -> int:
+        return len(self._scanners)
+
+    @property
+    def scanners_done(self) -> int:
+        return self._scanners_done
+
+    @property
+    def live_report(self) -> "ReconReport":
+        """The report as it stands, readable while scanners are still running.
+
+        Candidates are correlated into it as each scanner settles, so a
+        partial read is meaningful rather than empty.
+        """
+        return self._report
+
+    def _note_progress(self, payload: dict) -> None:
+        if self._progress_callback is None:
+            return
+        try:
+            self._progress_callback(payload)
+        except Exception:
+            # A broken or disconnected progress consumer must not abort a
+            # hunt that is otherwise working.
+            pass
+
     async def hunt(self) -> ReconReport:
         start = time.monotonic()
         loop  = asyncio.get_event_loop()
@@ -1216,9 +1477,7 @@ class OriginServerIPHunter:
                 ok, cert_ok, http_ok = await loop.run_in_executor(
                     None, self._verifier.verify, self._manual_ip
                 )
-                result.verified      = ok
-                result.cert_verified = cert_ok
-                result.http_verified = http_ok
+                result.record_verification(cert_ok, http_ok)
                 if ok:
                     result.confidence = min(result.confidence + 0.05, 1.0)
             if self._enrich:
@@ -1235,16 +1494,35 @@ class OriginServerIPHunter:
 
         sem = asyncio.Semaphore(self._scanner_concurrency)
 
+        total = len(self._scanners)
+
         async def run_scanner(scanner):
+            name = type(scanner).__name__
+            outcome, found = "ok", 0
             try:
                 async with sem:
                     results = await asyncio.wait_for(
                         scanner.scan(),
                         timeout=self._scanner_timeout,
                     )
+                found = len(results or [])
                 await self._correlator.feed(results, self._report)
-            except (asyncio.TimeoutError, Exception):
-                pass
+            except asyncio.TimeoutError:
+                outcome = "timeout"
+            except Exception:
+                outcome = "error"
+            # Progress is reported for every outcome, not just success: a
+            # scanner that timed out is exactly what a caller wants to see.
+            self._scanners_done += 1
+            self._note_progress(
+                {
+                    "scanner": name,
+                    "outcome": outcome,
+                    "results": found,
+                    "completed": self._scanners_done,
+                    "total": total,
+                }
+            )
 
         await asyncio.gather(*[run_scanner(s) for s in self._scanners])
 
@@ -1263,9 +1541,7 @@ class OriginServerIPHunter:
                     if not isinstance(vr, tuple):
                         continue
                     ok, cert_ok, http_ok = vr
-                    unverified[i].verified      = ok
-                    unverified[i].cert_verified = cert_ok
-                    unverified[i].http_verified = http_ok
+                    unverified[i].record_verification(cert_ok, http_ok)
                     if ok:
                         bonus = 0.0
                         if cert_ok:

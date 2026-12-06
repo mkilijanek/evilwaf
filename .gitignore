@@ -12,4 +12,9 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+build/
+dist/
+*.egg-info/
+.eggs/
+
 .DS_Store

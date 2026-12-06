@@ -8,6 +8,7 @@ from _deps import install_dependency_stubs
 install_dependency_stubs()
 
 import core.interceptor as i
+from core.record_store import RecordStore
 
 
 class InterceptorTargetedTest(unittest.TestCase):
@@ -322,9 +323,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             callbacks={"record": None},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
         with mock.patch.object(h, "_make_client_h2", return_value=None):
             with mock.patch.object(h, "_relay_raw", return_value=[]):
@@ -352,9 +352,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             callbacks={"request": None, "response": None, "record": None},
             magic=mock.Mock(apply=mock.Mock(return_value={"tcp": {}, "tor": {}}), _bind_to_tor=mock.Mock()),
             advisor=mock.Mock(advise=mock.Mock(return_value=i.AdvisorDecision(action="rotate_and_retry", delay=0.01, rotate_ip=True))),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
         req = b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         with mock.patch.object(i.H1Parser, "read_message", side_effect=[(req, b""), (b"HTTP/1.1 503 X\r\n\r\n", b""), Exception("x")]):
@@ -390,9 +389,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             callbacks={},
             magic=mock.Mock(),
             advisor=mock.Mock(),
-            records_list=[],
-            records_lock=threading.Lock(),
             is_waf_block=lambda _: False,
+            record_sink=mock.Mock(),
         )
         with mock.patch.object(i.select, "select", side_effect=[([rr.client_tls, rr.server_tls], [], []), ([rr.client_tls], [], []), ([rr.server_tls], [], []), ([], [], [])]):
             self.assertEqual(rr._relay_raw(), [])
@@ -403,8 +401,7 @@ class InterceptorTargetedTest(unittest.TestCase):
         inter._port = 18888
         inter._running = False
         inter._thread = None
-        inter._records = []
-        inter._records_lock = threading.Lock()
+        inter._record_store = RecordStore(record_limit=1000)
         inter._callbacks = {"request": None, "response": None, "record": None}
         inter.intercept_https = False
         inter._create_upstream_connection = mock.Mock()
@@ -499,8 +496,7 @@ class InterceptorTargetedTest(unittest.TestCase):
         inter2._port = 18889
         inter2._running = False
         inter2._thread = None
-        inter2._records = []
-        inter2._records_lock = threading.Lock()
+        inter2._record_store = RecordStore(record_limit=1000)
         inter2._callbacks = {"request": mock.Mock(), "response": None, "record": mock.Mock()}
         inter2.intercept_https = True
         inter2.https_intercepted = 0
@@ -587,8 +583,7 @@ class InterceptorTargetedTest(unittest.TestCase):
         inter3._server = None
         inter3._thread = None
         inter3.ca = mock.Mock()
-        inter3._records = []
-        inter3._records_lock = i.threading.Lock()
+        inter3._record_store = RecordStore(record_limit=1000)
         inter3._callbacks = {"request": None, "response": None, "record": None}
         inter3.intercept_https = False
         inter3._create_upstream_connection = mock.Mock()
@@ -700,29 +695,29 @@ class InterceptorTargetedTest(unittest.TestCase):
             def sendall(self, _):
                 return None
 
-        hndl = i.H2SessionHandler(TLS(), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl = i.H2SessionHandler(TLS(), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", return_value=([], [], [object()])):
             self.assertEqual(hndl._relay_raw(), [])
 
-        hndl2 = i.H2SessionHandler(TLS(read_side_effect=Exception("x")), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl2 = i.H2SessionHandler(TLS(read_side_effect=Exception("x")), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", return_value=([hndl2.client_tls], [], [])):
             self.assertEqual(hndl2._relay_raw(), [])
-        hndl2b = i.H2SessionHandler(TLS(read_side_effect=i.ssl.SSLWantReadError()), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl2b = i.H2SessionHandler(TLS(read_side_effect=i.ssl.SSLWantReadError()), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", side_effect=[([hndl2b.client_tls], [], []), Exception("stop")]):
             self.assertEqual(hndl2b._relay_raw(), [])
 
-        hndl3 = i.H2SessionHandler(TLS(), TLS(read_vals=[b""]), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl3 = i.H2SessionHandler(TLS(), TLS(read_vals=[b""]), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", return_value=([hndl3.server_tls], [], [])):
             self.assertEqual(hndl3._relay_raw(), [])
 
-        hndl4 = i.H2SessionHandler(TLS(), TLS(read_side_effect=i.ssl.SSLWantReadError()), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl4 = i.H2SessionHandler(TLS(), TLS(read_side_effect=i.ssl.SSLWantReadError()), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", side_effect=[([hndl4.server_tls], [], []), Exception("stop")]):
             self.assertEqual(hndl4._relay_raw(), [])
-        hndl5 = i.H2SessionHandler(TLS(), TLS(read_side_effect=Exception("x")), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl5 = i.H2SessionHandler(TLS(), TLS(read_side_effect=Exception("x")), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         with mock.patch.object(i.select, "select", return_value=([hndl5.server_tls], [], [])):
             self.assertEqual(hndl5._relay_raw(), [])
 
-        hndl6 = i.H2SessionHandler(TLS(setblocking_err=True), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), [], threading.Lock(), lambda _: False)
+        hndl6 = i.H2SessionHandler(TLS(setblocking_err=True), TLS(), "x", 443, "h2", {}, mock.Mock(), mock.Mock(), lambda _: False, mock.Mock())
         self.assertEqual(hndl6._relay_raw(), [])
 
         inter = i.Interceptor.__new__(i.Interceptor)
@@ -730,8 +725,7 @@ class InterceptorTargetedTest(unittest.TestCase):
         inter._port = 19991
         inter._running = False
         inter._thread = None
-        inter._records = []
-        inter._records_lock = threading.Lock()
+        inter._record_store = RecordStore(record_limit=1000)
         inter._callbacks = {"request": mock.Mock(), "response": None, "record": mock.Mock()}
         inter.intercept_https = False
         inter._create_upstream_connection = mock.Mock()

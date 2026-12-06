@@ -19,10 +19,16 @@ Run with::
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import sys
 import threading
+import time
 import traceback
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
@@ -38,6 +44,127 @@ INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
 INTERNAL_ERROR = -32603
+
+
+MAX_SESSIONS = 4
+
+
+class ProxySession:
+    """One running proxy, addressable by id.
+
+    Sessions are capped so a model driving the server cannot exhaust ports or
+    file descriptors by looping on proxy_start.
+    """
+
+    __slots__ = (
+        "session_id",
+        "interceptor",
+        "target",
+        "target_host",
+        "started_at",
+        "rate_limiter",
+    )
+
+    def __init__(
+        self,
+        session_id: str,
+        interceptor: Any,
+        target: str,
+        target_host: str,
+    ) -> None:
+        self.session_id = session_id
+        self.interceptor = interceptor
+        self.target = target
+        self.target_host = target_host
+        self.started_at = time.time()
+        self.rate_limiter = RateLimiter()
+
+    def describe(self) -> Dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "target": self.target,
+            "target_host": self.target_host,
+            "listen_address": self.interceptor.get_listen_address(),
+            "running": bool(self.interceptor.is_running()),
+            "uptime_seconds": round(time.time() - self.started_at, 3),
+        }
+
+
+MAX_HUNTS = 4
+
+# Requests a session may originate through request_send/request_replay.
+# A model composing requests in a loop should not be able to mount a flood
+# against an in-scope host by accident.
+SEND_RATE_LIMIT = 30
+SEND_RATE_WINDOW = 60.0
+
+
+class RateLimiter:
+    """Fixed-window counter, one per proxy session."""
+
+    __slots__ = ("limit", "window", "_hits", "_lock")
+
+    def __init__(self, limit: int = SEND_RATE_LIMIT, window: float = SEND_RATE_WINDOW):
+        self.limit = limit
+        self.window = window
+        self._hits: List[float] = []
+        self._lock = threading.Lock()
+
+    def check_and_consume(self) -> Tuple[bool, float, int]:
+        """Return (allowed, retry_after_seconds, remaining)."""
+        now = time.monotonic()
+        with self._lock:
+            cutoff = now - self.window
+            self._hits = [h for h in self._hits if h > cutoff]
+            if len(self._hits) >= self.limit:
+                retry = self._hits[0] + self.window - now
+                return False, max(0.0, round(retry, 3)), 0
+            self._hits.append(now)
+            return True, 0.0, self.limit - len(self._hits)
+
+
+class HuntRun:
+    """One origin hunt running in a background thread.
+
+    A hunt drives ten scanners with a 90s default timeout each, so the
+    synchronous call can outlast a client's tool timeout. This lets the hunt
+    outlive the call that started it and be polled instead.
+    """
+
+    __slots__ = (
+        "hunt_id",
+        "target",
+        "target_host",
+        "hunter",
+        "thread",
+        "started_at",
+        "finished_at",
+        "report",
+        "error",
+        "limit",
+        "progress",
+    )
+
+    def __init__(self, hunt_id: str, target: str, target_host: str, limit: int) -> None:
+        self.hunt_id = hunt_id
+        self.target = target
+        self.target_host = target_host
+        self.limit = limit
+        self.hunter: Any = None
+        self.thread: Optional[threading.Thread] = None
+        self.started_at = time.time()
+        self.finished_at: Optional[float] = None
+        self.report: Any = None
+        self.error: Optional[str] = None
+        self.progress: List[Dict[str, Any]] = []
+
+    @property
+    def state(self) -> str:
+        if self.error is not None:
+            return "failed"
+        if self.finished_at is not None:
+            return "complete"
+        return "running"
 
 
 class ToolError(Exception):
@@ -105,6 +232,94 @@ def _float_arg(
     return value
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep a 301/302 visible instead of following it.
+
+    A redirect is a WAF signal worth seeing - some deployments answer a
+    blocked request with a redirect to a challenge page.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+def _str_map_arg(args: Dict[str, Any], name: str) -> Dict[str, str]:
+    """Coerce an optional object of string values, rejecting anything else."""
+    raw = args.get(name)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ToolError(f"{name!r} must be an object of string values")
+    out: Dict[str, str] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ToolError(f"{name!r} must map strings to strings")
+        out[key] = value
+    return out
+
+
+def _record_origin(request: Any, fallback: str) -> str:
+    """Rebuild the origin a captured request was sent to.
+
+    The record keeps host, port and is_https separately, so composing from
+    host alone silently retargets a replay at port 80.
+    """
+    host = getattr(request, "host", "") or ""
+    if not host:
+        return fallback
+    scheme = "https" if getattr(request, "is_https", False) else "http"
+    port = int(getattr(request, "port", 0) or 0)
+    default = 443 if scheme == "https" else 80
+    if ":" in host or port in (0, default):
+        return f"{scheme}://{host}"
+    return f"{scheme}://{host}:{port}"
+
+
+# Characters left alone when encoding a request target. '%' is safe so a
+# caller's own percent-escapes survive; send a literal percent as %25.
+_PATH_SAFE = "/%:@&=+$,;!*'()[]~-._"
+_QUERY_SAFE = _PATH_SAFE + "?"
+
+
+def _encode_request_target(path: str, query: str) -> Tuple[str, str]:
+    """Percent-encode a payload so it can ride in the request line.
+
+    Payloads routinely contain spaces, quotes and angle brackets - exactly
+    what WAF rules look for - and an unencoded space makes the request
+    unsendable rather than blocked. Encoding is idempotent for input that is
+    already escaped.
+    """
+    return (
+        urllib.parse.quote(path, safe=_PATH_SAFE),
+        urllib.parse.quote(query, safe=_QUERY_SAFE),
+    )
+
+
+def _compose_url(target: str, path: str) -> str:
+    """Build an absolute URL from a target and an optional path.
+
+    The target may already be a URL, a bare host or host:port; a path may be
+    absolute, relative or carry a query string.
+    """
+    base = target if "://" in target else f"http://{target}"
+    parsed = urllib.parse.urlsplit(base)
+    scheme = parsed.scheme or "http"
+    netloc = parsed.netloc or parsed.path
+    if not path:
+        chosen = parsed.path if parsed.netloc else "/"
+        query = parsed.query
+    elif path.startswith(("http://", "https://")):
+        raise ToolError(
+            "path must be a path, not an absolute URL; the host comes from "
+            "target so it can be scope-checked"
+        )
+    else:
+        split = urllib.parse.urlsplit(path if path.startswith("/") else "/" + path)
+        chosen, query = split.path, split.query
+    safe_path, safe_query = _encode_request_target(chosen or "/", query)
+    return urllib.parse.urlunsplit((scheme, netloc, safe_path, safe_query, ""))
+
+
 class EvilWAFMCPServer:
     """Transport-agnostic MCP request handler.
 
@@ -117,11 +332,15 @@ class EvilWAFMCPServer:
         self,
         scope: Optional[TargetScope] = None,
         interceptor_factory: Optional[Callable[..., Any]] = None,
+        notification_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self._scope = scope if scope is not None else TargetScope()
         self._interceptor_factory = interceptor_factory
-        self._interceptor: Optional[Any] = None
-        self._interceptor_target: Optional[str] = None
+        self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
+        self._session_seq = 0
+        self._hunts: "OrderedDict[str, HuntRun]" = OrderedDict()
+        self._hunt_seq = 0
+        self._notification_sink = notification_sink
         self._lock = threading.Lock()
         self._initialized = False
 
@@ -130,6 +349,11 @@ class EvilWAFMCPServer:
             "ping": lambda params: {},
             "tools/list": self._handle_tools_list,
             "tools/call": self._handle_tools_call,
+            "resources/list": self._handle_resources_list,
+            "resources/templates/list": self._handle_resource_templates_list,
+            "resources/read": self._handle_resources_read,
+            "prompts/list": self._handle_prompts_list,
+            "prompts/get": self._handle_prompts_get,
         }
         self._tools: Dict[str, Tuple[Dict[str, Any], Callable[[Dict[str, Any]], Any]]]
         self._tools = self._build_tools()
@@ -197,7 +421,11 @@ class EvilWAFMCPServer:
         )
         return {
             "protocolVersion": version,
-            "capabilities": {"tools": {"listChanged": False}},
+            "capabilities": {
+                "tools": {"listChanged": False},
+                "resources": {"listChanged": False, "subscribe": False},
+                "prompts": {"listChanged": False},
+            },
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
             "instructions": (
                 "EvilWAF MCP server for authorized WAF testing. Every tool that "
@@ -237,6 +465,333 @@ class EvilWAFMCPServer:
             )
         return _tool_result(payload)
 
+    # ------------------------------------------------------------ resources
+
+    SCOPE_URI = "evilwaf://scope"
+    CA_URI = "evilwaf://ca/certificate"
+    RECORD_URI_PREFIX = "evilwaf://records/"
+    SPOOL_URI_PREFIX = "evilwaf://spool/"
+
+    def _handle_resources_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Concrete resources readable right now.
+
+        The scope is always present; everything else depends on a live proxy
+        session, so the list reflects what a read would actually return
+        rather than advertising URIs that would immediately fail.
+        """
+        resources: List[Dict[str, Any]] = [
+            {
+                "uri": self.SCOPE_URI,
+                "name": "Authorization scope",
+                "description": (
+                    "The hosts this server is permitted to generate traffic "
+                    "against. Read this before planning any work."
+                ),
+                "mimeType": "application/json",
+            }
+        ]
+        single = len(self._sessions) == 1
+        for session in self._sessions.values():
+            # With one session the short URIs are unambiguous and match the
+            # single-session docs. With several, every URI names its session so
+            # a listed URI is never ambiguous.
+            prefix = "" if single else f"sessions/{session.session_id}/"
+            suffix = "" if single else f" [{session.session_id}]"
+            resources.append(
+                {
+                    "uri": f"evilwaf://{prefix}ca/certificate",
+                    "name": f"MITM CA certificate{suffix}",
+                    "description": (
+                        "PEM for the generated CA. Trust it in the client "
+                        "under test so HTTPS interception does not fail "
+                        "certificate validation."
+                    ),
+                    "mimeType": "application/x-pem-file",
+                }
+            )
+            for index in range(len(session.interceptor.get_records())):
+                resources.append(
+                    {
+                        "uri": f"evilwaf://{prefix}records/{index}",
+                        "name": f"Captured record {index}{suffix}",
+                        "description": (
+                            "One request/response pair with its pass or block "
+                            "verdict."
+                        ),
+                        "mimeType": "application/json",
+                    }
+                )
+        return {"resources": resources}
+
+    def _handle_resource_templates_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "resourceTemplates": [
+                {
+                    "uriTemplate": self.RECORD_URI_PREFIX + "{index}",
+                    "name": "Captured record by index",
+                    "description": (
+                        "Drill into a single record without re-fetching the "
+                        "whole list. Index is 0-based over the in-memory "
+                        "buffer, oldest first."
+                    ),
+                    "mimeType": "application/json",
+                },
+                {
+                    "uriTemplate": self.SPOOL_URI_PREFIX + "{limit}",
+                    "name": "Spooled record archive readback",
+                    "description": (
+                        "Records evicted from the in-memory buffer to the "
+                        "JSONL spool. The segment is the maximum number of "
+                        "records to read back."
+                    ),
+                    "mimeType": "application/json",
+                },
+            ]
+        }
+
+    def _resource_scope(self) -> Tuple[str, str]:
+        return "application/json", _dumps(self._tool_scope_describe({}))
+
+    def _resource_ca(self, args: Dict[str, Any]) -> Tuple[str, str]:
+        interceptor = self._active_interceptor(args)
+        paths = dict(interceptor.export_ca_certificates(None) or {})
+        pem_path = (
+            paths.get("ca_cert")
+            or paths.get("cert")
+            or next(
+                (v for k, v in sorted(paths.items()) if str(v).endswith(".pem")), None
+            )
+        )
+        if not pem_path:
+            raise ToolError(
+                "the proxy session exported no CA certificate path; "
+                f"available keys: {sorted(paths)}"
+            )
+        try:
+            with open(pem_path, "r", encoding="utf-8") as handle:
+                return "application/x-pem-file", handle.read()
+        except OSError as exc:
+            raise ToolError(f"cannot read CA certificate {pem_path}: {exc}") from exc
+
+    def _resource_record(self, raw_index: str, args: Dict[str, Any]) -> Tuple[str, str]:
+        try:
+            index = int(raw_index)
+        except ValueError:
+            raise ToolError(
+                f"record index must be an integer, got {raw_index!r}"
+            ) from None
+        interceptor = self._active_interceptor(args)
+        records = interceptor.get_records()
+        if index < 0 or index >= len(records):
+            raise ToolError(
+                f"no record at index {index}; {len(records)} record(s) buffered"
+            )
+        payload = self._summarize_record(records[index])
+        self._require_recorded_host(payload)
+        return "application/json", _dumps(payload)
+
+    def _resource_spool(self, raw_limit: str, args: Dict[str, Any]) -> Tuple[str, str]:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            raise ToolError(
+                f"spool limit must be an integer, got {raw_limit!r}"
+            ) from None
+        if limit < 1 or limit > 500:
+            raise ToolError("spool limit must be between 1 and 500")
+        interceptor = self._active_interceptor(args)
+        rows = list(interceptor.get_spooled_records(limit=limit) or [])
+        for row in rows:
+            self._require_recorded_host(row)
+        return "application/json", _dumps({"returned": len(rows), "records": rows})
+
+    def _require_recorded_host(self, payload: Dict[str, Any]) -> None:
+        """Re-check a captured record's host against the current scope.
+
+        proxy_start already gates the target, so a buffered record is
+        in-scope by construction. This matters when the scope is narrowed
+        after capture: stale records for a host no longer authorized must not
+        be readable just because they were collected earlier.
+        """
+        host = payload.get("host")
+        if not isinstance(host, str) or not host:
+            return
+        self._require_scope(host)
+
+    SESSION_URI_PREFIX = "evilwaf://sessions/"
+
+    @staticmethod
+    def _split_session_uri(uri: str) -> Tuple[Dict[str, Any], str]:
+        """Peel the sessions/{id}/ segment off a resource URI.
+
+        Returns resolver args plus the remaining path, so the qualified and
+        unqualified forms share one implementation.
+        """
+        rest = uri[len(EvilWAFMCPServer.SESSION_URI_PREFIX) :]
+        session_id, _, tail = rest.partition("/")
+        if not session_id or not tail:
+            raise ToolError(
+                "session resource uri must look like "
+                f"{EvilWAFMCPServer.SESSION_URI_PREFIX}<id>/records/<index>, "
+                f"got {uri!r}"
+            )
+        return {"session_id": session_id}, tail
+
+    def _handle_resources_read(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise ToolError("resources/read requires a string 'uri'")
+
+        if uri == self.SCOPE_URI:
+            mime, text = self._resource_scope()
+            return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
+
+        if uri.startswith(self.SESSION_URI_PREFIX):
+            args, path = self._split_session_uri(uri)
+        elif uri.startswith("evilwaf://"):
+            args, path = {}, uri[len("evilwaf://") :]
+        else:
+            raise ToolError(f"unknown resource uri {uri!r}")
+
+        if path == "ca/certificate":
+            mime, text = self._resource_ca(args)
+        elif path.startswith("records/"):
+            mime, text = self._resource_record(path[len("records/") :], args)
+        elif path.startswith("spool/"):
+            mime, text = self._resource_spool(path[len("spool/") :], args)
+        else:
+            raise ToolError(f"unknown resource uri {uri!r}")
+
+        return {"contents": [{"uri": uri, "mimeType": mime, "text": text}]}
+
+    # -------------------------------------------------------------- prompts
+
+    def _scope_preamble(self) -> str:
+        """Every prompt opens with this, so scope is in context before tools."""
+        if self._scope.is_empty():
+            return (
+                "AUTHORIZATION: no scope is configured on this server, so every "
+                "traffic-generating tool will refuse. Stop and tell the operator "
+                "to set EVILWAF_MCP_ALLOWED_TARGETS or EVILWAF_MCP_SCOPE_FILE to "
+                "the hosts they are explicitly authorized to test. Do not attempt "
+                "to work around this."
+            )
+        return (
+            "AUTHORIZATION: this server is restricted to "
+            f"{', '.join(self._scope.entries)}. Anything outside that is refused, "
+            "and a refusal is an authorization boundary, not an error to retry or "
+            "work around. Confirm the target is in scope with scope_describe "
+            "before sending traffic."
+        )
+
+    def _prompt_definitions(self) -> Dict[str, Dict[str, Any]]:
+        target_arg = {
+            "name": "target",
+            "description": "Target URL or host, which must be inside the scope.",
+            "required": True,
+        }
+        return {
+            "waf_bypass_assessment": {
+                "description": (
+                    "Fingerprint the WAF, run traffic through the proxy and "
+                    "report which techniques passed or were blocked."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Assess WAF bypass behaviour for {target}.\n\n"
+                    "1. scope_describe with target={target} to confirm it is "
+                    "authorized.\n"
+                    "2. waf_detect against {target} to fingerprint the vendor.\n"
+                    "3. proxy_start with target={target}; note the listen "
+                    "address it returns.\n"
+                    "4. Drive the tool under test through that proxy address.\n"
+                    "5. proxy_get_metrics for pass and block counts, then "
+                    "proxy_get_records to see which requests were blocked.\n"
+                    "6. proxy_stop when finished.\n\n"
+                    "Report what the evidence supports: a request passing the "
+                    "WAF is not proof the payload reached anything exploitable."
+                ),
+            },
+            "origin_discovery": {
+                "description": (
+                    "Hunt for the origin behind a WAF or CDN, then confirm a "
+                    "candidate by addressing it directly."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Find the origin server behind {target}.\n\n"
+                    "1. scope_describe with target={target}.\n"
+                    "2. origin_hunt against {target}. This fans out many "
+                    "outbound probes, so run it once and work from the "
+                    "result.\n"
+                    "3. Read the candidate grades, not just the confidence "
+                    "numbers. A content match can be another CDN node, a "
+                    "shared host or a cache; a certificate match is bound to "
+                    "the name.\n"
+                    "4. To confirm a candidate, proxy_start with "
+                    "target={target} and override_ip set to that IP, then send "
+                    "traffic and compare responses. override_ip is scope "
+                    "checked separately, so an unauthorized IP is refused.\n"
+                    "5. proxy_stop when finished.\n\n"
+                    "State the evidence grade for any IP you report."
+                ),
+            },
+            "rate_limit_evasion": {
+                "description": (
+                    "Observe rate limiting and rotate identity between "
+                    "requests when blocks appear."
+                ),
+                "arguments": [target_arg],
+                "body": (
+                    "Investigate rate limiting on {target}.\n\n"
+                    "1. scope_describe with target={target}.\n"
+                    "2. rotation_status to see which layers are available; Tor "
+                    "and TLS rotation need their own setup.\n"
+                    "3. proxy_start with target={target}.\n"
+                    "4. Drive traffic and poll proxy_get_metrics; a rising "
+                    "blocked_records count is the signal.\n"
+                    "5. When blocks appear, rotation_rotate the relevant layer "
+                    "and compare the block rate before and after.\n"
+                    "6. proxy_stop when finished.\n\n"
+                    "Keep volume proportionate to what the engagement "
+                    "authorizes; this is a rate limit study, not a load test."
+                ),
+            },
+        }
+
+    def _handle_prompts_list(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "prompts": [
+                {
+                    "name": name,
+                    "description": spec["description"],
+                    "arguments": spec["arguments"],
+                }
+                for name, spec in self._prompt_definitions().items()
+            ]
+        }
+
+    def _handle_prompts_get(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        name = params.get("name")
+        if not isinstance(name, str):
+            raise ToolError("prompts/get requires a string 'name'")
+        spec = self._prompt_definitions().get(name)
+        if spec is None:
+            raise ToolError(f"unknown prompt {name!r}")
+
+        args = params.get("arguments") or {}
+        if not isinstance(args, dict):
+            raise ToolError("'arguments' must be an object")
+        target = args.get("target")
+        if not isinstance(target, str) or not target:
+            raise ToolError(f"prompt {name!r} requires a string 'target' argument")
+
+        text = f"{self._scope_preamble()}\n\n" + spec["body"].format(target=target)
+        return {
+            "description": spec["description"],
+            "messages": [{"role": "user", "content": {"type": "text", "text": text}}],
+        }
+
     # ----------------------------------------------------------- tool table
 
     def _build_tools(
@@ -246,6 +801,43 @@ class EvilWAFMCPServer:
             "type": "string",
             "description": "Target URL, hostname or host:port. Must be inside the "
             "operator-configured authorization scope.",
+        }
+        hunt_props = {
+            "verify": {
+                "type": "boolean",
+                "description": "Probe candidates to confirm they serve the "
+                "target (default true).",
+            },
+            "enrich": {
+                "type": "boolean",
+                "description": "Annotate candidates with ASN/org/country "
+                "(default true).",
+            },
+            "scanner_concurrency": {
+                "type": "integer",
+                "description": "Scanners to run in parallel (default 4).",
+                "minimum": 1,
+                "maximum": 16,
+            },
+            "scanner_timeout": {
+                "type": "number",
+                "description": "Per-scanner timeout in seconds (default 90).",
+                "minimum": 5,
+                "maximum": 600,
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum candidates to return (default 10).",
+                "minimum": 1,
+                "maximum": 100,
+            },
+        }
+        session_prop = {
+            "type": "string",
+            "description": "Which proxy session to act on, from proxy_start or "
+            "proxy_list_sessions. Optional while exactly one session is open; "
+            "required once several are, so an ambiguous call fails instead of "
+            "picking one.",
         }
 
         def tool(
@@ -294,7 +886,9 @@ class EvilWAFMCPServer:
                 "proxy_start",
                 "Start the intercepting proxy in the background and return its "
                 "listen address. Tools that support --proxy can then be pointed "
-                "at it. Only one proxy session runs at a time.",
+                "at it. Returns a session_id; up to "
+                f"{MAX_SESSIONS} sessions can run concurrently, so use "
+                "listen_port 0 to avoid port clashes.",
                 {
                     "target": target_prop,
                     "listen_host": {
@@ -337,10 +931,26 @@ class EvilWAFMCPServer:
                 open_world=True,
             ),
             tool(
-                "proxy_stop",
-                "Stop the running proxy session and release its listening socket. "
-                "Captured records stay readable until proxy_clear_records.",
+                "proxy_list_sessions",
+                "List every open proxy session with its id, target, listen "
+                "address and uptime. Use the ids with the other proxy tools "
+                "when more than one session is running.",
                 {},
+                [],
+                self._tool_proxy_list_sessions,
+            ),
+            tool(
+                "proxy_stop",
+                "Stop a proxy session and release its listening socket. Captured "
+                "records stay readable until proxy_clear_records. Pass all=true "
+                "to stop every open session.",
+                {
+                    "session_id": session_prop,
+                    "all": {
+                        "type": "boolean",
+                        "description": "Stop every open session (default false).",
+                    },
+                },
                 [],
                 self._tool_proxy_stop,
                 read_only=False,
@@ -350,7 +960,9 @@ class EvilWAFMCPServer:
                 "proxy_status",
                 "Report whether a proxy session is running, its listen address, "
                 "target and HTTPS interception counters.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_status,
             ),
@@ -360,6 +972,7 @@ class EvilWAFMCPServer:
                 "record carries the request line, status code, timing and the "
                 "pass/block verdict used for WAF analysis.",
                 {
+                    "session_id": session_prop,
                     "limit": {
                         "type": "integer",
                         "description": "Maximum records to return (default 50, max 500).",
@@ -382,7 +995,9 @@ class EvilWAFMCPServer:
                 "proxy_get_metrics",
                 "Return proxy accounting: uptime, total/passed/blocked record "
                 "counts and spool state. Cheap to poll while traffic runs.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_get_metrics,
             ),
@@ -390,7 +1005,9 @@ class EvilWAFMCPServer:
                 "proxy_clear_records",
                 "Discard all in-memory captured records. Use between test phases "
                 "so analysis is not polluted by earlier traffic.",
-                {},
+                {
+                    "session_id": session_prop,
+                },
                 [],
                 self._tool_proxy_clear_records,
                 read_only=False,
@@ -401,14 +1018,108 @@ class EvilWAFMCPServer:
                 "Export the generated MITM CA certificate so the client under test "
                 "can trust it. Returns the written file paths.",
                 {
+                    "session_id": session_prop,
                     "export_dir": {
                         "type": "string",
                         "description": "Directory to write the CA material into.",
-                    }
+                    },
                 },
                 [],
                 self._tool_proxy_export_ca,
                 read_only=False,
+            ),
+            tool(
+                "technique_list",
+                "Enumerate the traffic-shaping techniques this build supports, "
+                "with the per-session request rate limit. Makes no network "
+                "requests.",
+                {},
+                [],
+                self._tool_technique_list,
+            ),
+            tool(
+                "request_send",
+                "Send one request through the active proxy session and return "
+                "the resulting record, so a payload can be probed and its "
+                "pass/block verdict read back without an external HTTP client. "
+                f"Rate limited to {SEND_RATE_LIMIT} requests per "
+                f"{SEND_RATE_WINDOW:g}s per session.",
+                {
+                    "target": target_prop,
+                    "session_id": session_prop,
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method (default GET).",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Path and optional query, e.g. "
+                        "/search?q=1. Must be a path, not an absolute URL: "
+                        "the host comes from target so it is scope-checked.",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "Extra request headers.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Request body, sent as UTF-8.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait (default 15).",
+                        "minimum": 1,
+                        "maximum": 120,
+                    },
+                },
+                ["target"],
+                self._tool_request_send,
+                read_only=False,
+                open_world=True,
+            ),
+            tool(
+                "request_replay",
+                "Replay a captured request, optionally overriding the method, "
+                "path, headers or body, and return both the original and the "
+                "new record so the verdicts can be compared. The replayed "
+                "host is re-checked against the current scope.",
+                {
+                    "session_id": session_prop,
+                    "record_index": {
+                        "type": "integer",
+                        "description": "0-based index into the session's "
+                        "records; -1 (default) replays the most recent.",
+                        "minimum": -1,
+                    },
+                    "method": {
+                        "type": "string",
+                        "description": "Override the method.",
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Override the path and query.",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "description": "Headers merged over the captured ones.",
+                        "additionalProperties": {"type": "string"},
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Replacement body, sent as UTF-8.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "description": "Seconds to wait (default 15).",
+                        "minimum": 1,
+                        "maximum": 120,
+                    },
+                },
+                [],
+                self._tool_request_replay,
+                read_only=False,
+                open_world=True,
             ),
             tool(
                 "waf_detect",
@@ -439,41 +1150,58 @@ class EvilWAFMCPServer:
                 "and active scanners (DNS history, CT logs, subdomain enumeration, "
                 "DNS misconfiguration, cloud and code leaks, header and favicon "
                 "probes, ASN ranges) and ranking candidates by confidence. This "
-                "fans out many outbound requests and can take over a minute.",
+                "fans out many outbound requests and can take over a minute. "
+                "Emits notifications/progress per scanner. Set deadline to cap "
+                "the run and get partial results instead of nothing; or use "
+                "origin_hunt_start if your client's tool timeout is short.",
                 {
                     "target": target_prop,
-                    "verify": {
-                        "type": "boolean",
-                        "description": "Probe candidates to confirm they serve the "
-                        "target (default true).",
-                    },
-                    "enrich": {
-                        "type": "boolean",
-                        "description": "Annotate candidates with ASN/org/country "
-                        "(default true).",
-                    },
-                    "scanner_concurrency": {
-                        "type": "integer",
-                        "description": "Scanners to run in parallel (default 4).",
-                        "minimum": 1,
-                        "maximum": 16,
-                    },
-                    "scanner_timeout": {
+                    **hunt_props,
+                    "deadline": {
                         "type": "number",
-                        "description": "Per-scanner timeout in seconds (default 90).",
-                        "minimum": 5,
-                        "maximum": 600,
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Maximum candidates to return (default 10).",
-                        "minimum": 1,
-                        "maximum": 100,
+                        "description": "Overall seconds to allow. On expiry the "
+                        "candidates found so far are returned with "
+                        "partial=true rather than raising. 0 (default) "
+                        "waits for every scanner.",
+                        "minimum": 0,
+                        "maximum": 3600,
                     },
                 },
                 ["target"],
                 self._tool_origin_hunt,
                 open_world=True,
+            ),
+            tool(
+                "origin_hunt_start",
+                "Start an origin hunt in the background and return a hunt_id "
+                "immediately, for clients whose tool timeout is shorter than a "
+                "full run. Poll origin_hunt_status for candidates found so far.",
+                {"target": target_prop, **hunt_props},
+                ["target"],
+                self._tool_origin_hunt_start,
+                read_only=False,
+                open_world=True,
+            ),
+            tool(
+                "origin_hunt_status",
+                "Report a background hunt's state, which scanners have settled "
+                "and the candidates correlated so far. Results are marked "
+                "partial=true while the hunt is still running.",
+                {
+                    "hunt_id": {
+                        "type": "string",
+                        "description": "Id returned by origin_hunt_start.",
+                    }
+                },
+                ["hunt_id"],
+                self._tool_origin_hunt_status,
+            ),
+            tool(
+                "origin_hunt_list",
+                "List background hunts with their state and scanner progress.",
+                {},
+                [],
+                self._tool_origin_hunt_list,
             ),
             tool(
                 "rotation_status",
@@ -562,12 +1290,32 @@ class EvilWAFMCPServer:
         spool_path = _str_arg(args, "record_spool_path", required=False)
 
         with self._lock:
-            if self._interceptor is not None and self._interceptor.is_running():
-                raise ToolError(
-                    "a proxy session is already running at "
-                    f"{self._interceptor.get_listen_address()} for target "
-                    f"{self._interceptor_target!r}; call proxy_stop first"
+            self._reap_dead_sessions_unlocked()
+            if len(self._sessions) >= MAX_SESSIONS:
+                running = ", ".join(
+                    f"{s.session_id} ({s.interceptor.get_listen_address()})"
+                    for s in self._sessions.values()
                 )
+                raise ToolError(
+                    f"session cap reached: {MAX_SESSIONS} proxies already "
+                    f"running [{running}]; stop one before starting another"
+                )
+            if listen_port != 0:
+                clash = next(
+                    (
+                        s
+                        for s in self._sessions.values()
+                        if s.interceptor.get_listen_address()
+                        == f"{listen_host}:{listen_port}"
+                    ),
+                    None,
+                )
+                if clash is not None:
+                    raise ToolError(
+                        f"{listen_host}:{listen_port} is already used by session "
+                        f"{clash.session_id!r}; use listen_port 0 to let the OS "
+                        "pick a free port for a concurrent session"
+                    )
 
             interceptor = self._make_interceptor(
                 listen_host=listen_host,
@@ -579,52 +1327,128 @@ class EvilWAFMCPServer:
                 record_spool_path=spool_path or None,
             )
             interceptor.start()
-            self._interceptor = interceptor
-            self._interceptor_target = target
+            self._session_seq += 1
+            session_id = f"s{self._session_seq}"
+            session = ProxySession(session_id, interceptor, target, host)
+            self._sessions[session_id] = session
 
         return {
             "started": True,
+            "session_id": session_id,
             "target": target,
             "target_host": host,
             "listen_address": interceptor.get_listen_address(),
             "intercept_https": intercept_https,
             "override_ip": override_ip or None,
             "record_spool_path": spool_path or None,
+            "active_sessions": len(self._sessions),
             "hint": "Point the tool under test at this address, e.g. "
             f"curl --proxy http://{interceptor.get_listen_address()} {target}",
         }
 
-    def _active_interceptor(self) -> Any:
-        interceptor = self._interceptor
-        if interceptor is None:
+    def _reap_dead_sessions_unlocked(self) -> None:
+        """Drop sessions whose listener has died, so the cap reflects reality."""
+        for session_id, session in list(self._sessions.items()):
+            if not session.interceptor.is_running():
+                del self._sessions[session_id]
+
+    def _resolve_session(self, args: Dict[str, Any]) -> ProxySession:
+        """Pick the session a tool call refers to.
+
+        An explicit session_id always wins. With exactly one session the id is
+        optional, which is what keeps single-session use unchanged. With
+        several, the call is ambiguous and must fail rather than guess at
+        which proxy the caller meant.
+        """
+        session_id = _str_arg(args, "session_id", required=False)
+        if session_id:
+            session = self._sessions.get(session_id)
+            if session is None:
+                known = sorted(self._sessions) or ["none"]
+                raise ToolError(
+                    f"unknown session_id {session_id!r}; open sessions: "
+                    f"{', '.join(known)}"
+                )
+            return session
+        if not self._sessions:
             raise ToolError("no proxy session; call proxy_start first")
-        return interceptor
+        if len(self._sessions) > 1:
+            raise ToolError(
+                f"{len(self._sessions)} proxy sessions are open "
+                f"({', '.join(sorted(self._sessions))}); pass session_id to say "
+                "which one"
+            )
+        return next(iter(self._sessions.values()))
+
+    def _active_interceptor(self, args: Optional[Dict[str, Any]] = None) -> Any:
+        return self._resolve_session(args or {}).interceptor
+
+    def _tool_proxy_list_sessions(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            self._reap_dead_sessions_unlocked()
+            sessions = [s.describe() for s in self._sessions.values()]
+        return {
+            "count": len(sessions),
+            "max_sessions": MAX_SESSIONS,
+            "sessions": sessions,
+        }
 
     def _tool_proxy_stop(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        stop_all = _bool_arg(args, "all", False)
         with self._lock:
-            interceptor = self._interceptor
-            if interceptor is None:
+            if stop_all:
+                stopped = []
+                for session in list(self._sessions.values()):
+                    was_running = bool(session.interceptor.is_running())
+                    session.interceptor.stop()
+                    stopped.append(
+                        {
+                            "session_id": session.session_id,
+                            "target": session.target,
+                            "was_running": was_running,
+                        }
+                    )
+                self._sessions.clear()
+                return {"stopped": len(stopped), "sessions": stopped}
+
+            if not self._sessions:
                 return {"stopped": False, "reason": "no proxy session was running"}
-            was_running = interceptor.is_running()
-            interceptor.stop()
-            self._interceptor = None
-            target = self._interceptor_target
-            self._interceptor_target = None
-        return {"stopped": True, "was_running": was_running, "target": target}
+            session = self._resolve_session(args)
+            was_running = bool(session.interceptor.is_running())
+            session.interceptor.stop()
+            del self._sessions[session.session_id]
+        return {
+            "stopped": True,
+            "session_id": session.session_id,
+            "was_running": was_running,
+            "target": session.target,
+            "remaining_sessions": len(self._sessions),
+        }
 
     def _tool_proxy_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._interceptor
-        if interceptor is None:
-            return {"running": False, "target": None}
-        return {
-            "running": bool(interceptor.is_running()),
-            "target": self._interceptor_target,
-            "listen_address": interceptor.get_listen_address(),
-            "intercept_https": bool(getattr(interceptor, "intercept_https", False)),
-            "https_intercepted": int(getattr(interceptor, "https_intercepted", 0)),
-            "https_tunneled": int(getattr(interceptor, "https_tunneled", 0)),
-            "https_errors": int(getattr(interceptor, "https_errors", 0)),
-        }
+        if not self._sessions:
+            return {"running": False, "target": None, "sessions": 0}
+        session = self._resolve_session(args)
+        interceptor = session.interceptor
+        payload = session.describe()
+        payload.update(
+            {
+                "intercept_https": bool(getattr(interceptor, "intercept_https", False)),
+                "https_intercepted": int(getattr(interceptor, "https_intercepted", 0)),
+                "https_tunneled": int(getattr(interceptor, "https_tunneled", 0)),
+                "https_errors": int(getattr(interceptor, "https_errors", 0)),
+                "sessions": len(self._sessions),
+            }
+        )
+        return payload
+
+    def close(self) -> Dict[str, Any]:
+        """Stop every session. Called when the stdio loop ends.
+
+        Without this, a client disconnecting leaves listeners bound for the
+        lifetime of the process.
+        """
+        return self._tool_proxy_stop({"all": True})
 
     @staticmethod
     def _summarize_record(record: Any) -> Dict[str, Any]:
@@ -633,7 +1457,7 @@ class EvilWAFMCPServer:
         return dict(RecordStore.serialize_record(record))
 
     def _tool_proxy_get_records(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         limit = _int_arg(args, "limit", 50, minimum=1, maximum=500)
         only_blocked = _bool_arg(args, "only_blocked", False)
         include_spooled = _bool_arg(args, "include_spooled", False)
@@ -660,26 +1484,245 @@ class EvilWAFMCPServer:
         return payload
 
     def _tool_proxy_get_metrics(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        session = self._resolve_session(args)
+        interceptor = session.interceptor
         metrics = dict(interceptor.get_metrics() or {})
-        metrics["target"] = self._interceptor_target
+        metrics["target"] = session.target
+        metrics["session_id"] = session.session_id
         metrics["running"] = bool(interceptor.is_running())
         return metrics
 
     def _tool_proxy_clear_records(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         cleared = len(interceptor.get_records())
         interceptor.clear_records()
         return {"cleared": cleared}
 
     def _tool_proxy_export_ca(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        interceptor = self._active_interceptor()
+        interceptor = self._active_interceptor(args)
         export_dir = _str_arg(args, "export_dir", required=False)
         paths = interceptor.export_ca_certificates(export_dir or None)
         return {
             "exported": dict(paths or {}),
             "hint": "Trust the CA certificate in the client under test so MITM "
             "interception of HTTPS does not fail certificate validation.",
+        }
+
+    # Transport techniques this codebase actually implements. These are the
+    # names the interceptor records in ProxyRecord.technique_applied; there is
+    # no payload-mutation engine here (see #79), so technique_list reports
+    # what exists rather than inventing names a caller could not rely on.
+    TECHNIQUES: Dict[str, str] = {
+        "tcp_fp": "Rotate TCP option fingerprints per request "
+        "(TCPOptionsManipulator). Applied automatically by the proxy.",
+        "tls_fp": "Rotate the TLS ClientHello fingerprint, paired with the TCP "
+        "profile (TLSFingerprinter). Applied automatically by the proxy.",
+        "ip_rotation": "Request a fresh Tor circuit before the next request "
+        "(TorRotator). Requires a reachable Tor control port.",
+        "h2": "Negotiate HTTP/2 upstream, so the request is framed differently "
+        "from the HTTP/1.1 path.",
+    }
+
+    def _tool_technique_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "techniques": [
+                {"name": name, "description": desc, "layer": "transport"}
+                for name, desc in self.TECHNIQUES.items()
+            ],
+            "count": len(self.TECHNIQUES),
+            "note": "These are transport-layer techniques. This build has no "
+            "payload-mutation engine (case juggling, encoding, chunking), so "
+            "no such technique names are offered. Compose payload variants in "
+            "the request_send body or path and read the verdict back.",
+            "rate_limit": {
+                "requests": SEND_RATE_LIMIT,
+                "window_seconds": SEND_RATE_WINDOW,
+                "scope": "per proxy session",
+            },
+        }
+
+    def _require_send_budget(self, session: ProxySession) -> int:
+        allowed, retry_after, remaining = session.rate_limiter.check_and_consume()
+        if not allowed:
+            raise ToolError(
+                f"rate limit: {SEND_RATE_LIMIT} requests per "
+                f"{SEND_RATE_WINDOW:g}s per session exceeded for "
+                f"{session.session_id!r}; retry in {retry_after}s"
+            )
+        return remaining
+
+    def _send_through_proxy(
+        self,
+        session: ProxySession,
+        url: str,
+        method: str,
+        headers: Dict[str, str],
+        body: Optional[bytes],
+        timeout: float,
+    ) -> Dict[str, Any]:
+        """Issue one request through the session's proxy.
+
+        Going through the listener rather than straight out is the point: the
+        request traverses the full interception path, so it is scored and
+        recorded exactly like external traffic and the returned record shape
+        matches proxy_get_records for free.
+        """
+        import urllib.error
+        import urllib.request
+
+        proxy = session.interceptor.get_listen_address()
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler(
+                {"http": f"http://{proxy}", "https": f"http://{proxy}"}
+            ),
+            _NoRedirect(),
+        )
+        request = urllib.request.Request(url, data=body, method=method)
+        for key, value in headers.items():
+            request.add_header(key, value)
+
+        started = time.monotonic()
+        status: Optional[int] = None
+        error: Optional[str] = None
+        length = 0
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                status = int(response.status)
+                length = len(response.read())
+        except urllib.error.HTTPError as exc:
+            # A 403 from a WAF is the signal under test, not a failure.
+            status = int(exc.code)
+            try:
+                length = len(exc.read())
+            except Exception:
+                length = 0
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        return {
+            "status_code": status,
+            "response_bytes": length,
+            "elapsed_seconds": round(time.monotonic() - started, 3),
+            "transport_error": error,
+        }
+
+    RECORD_SETTLE_SECONDS = 1.5
+
+    def _record_after_send(
+        self, session: ProxySession, before: int, timeout: float
+    ) -> Optional[Dict[str, Any]]:
+        """Wait briefly for the record the proxy appends on its own thread.
+
+        The append happens milliseconds after the response, so the ceiling is
+        short: a long wait would only stall a caller whose request produced no
+        record at all.
+        """
+        deadline = time.monotonic() + min(timeout, self.RECORD_SETTLE_SECONDS)
+        while time.monotonic() < deadline:
+            records = session.interceptor.get_records()
+            if len(records) > before:
+                return self._summarize_record(records[-1])
+            time.sleep(0.02)
+        return None
+
+    def _tool_request_send(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        session = self._resolve_session(args)
+        remaining = self._require_send_budget(session)
+
+        method = (
+            _str_arg(args, "method", required=False, default="GET") or "GET"
+        ).upper()
+        path = _str_arg(args, "path", required=False, default="") or ""
+        headers = _str_map_arg(args, "headers")
+        raw_body = _str_arg(args, "body", required=False)
+        timeout = _float_arg(args, "timeout", 15.0, minimum=1.0, maximum=120.0)
+
+        url = _compose_url(target, path)
+        body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
+        before = len(session.interceptor.get_records())
+        outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
+        record = (
+            None
+            if outcome["transport_error"]
+            else self._record_after_send(session, before, timeout)
+        )
+
+        return {
+            "sent": outcome["transport_error"] is None,
+            "session_id": session.session_id,
+            "target_host": host,
+            "url": url,
+            "method": method,
+            "requests_remaining_in_window": remaining,
+            "record": record,
+            **outcome,
+        }
+
+    def _tool_request_replay(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        session = self._resolve_session(args)
+        index = _int_arg(args, "record_index", -1, minimum=-1)
+        records = session.interceptor.get_records()
+        if not records:
+            raise ToolError(
+                f"session {session.session_id!r} has captured no records to replay"
+            )
+        if index == -1:
+            index = len(records) - 1
+        if index >= len(records):
+            raise ToolError(
+                f"no record at index {index}; {len(records)} record(s) captured"
+            )
+
+        original = records[index]
+        request = getattr(original, "request", None)
+        record_host = getattr(request, "host", "") or ""
+        # The record was in scope when captured, not necessarily now: a scope
+        # narrowed after capture must not leave old requests replayable.
+        if record_host:
+            self._require_scope(record_host)
+
+        remaining = self._require_send_budget(session)
+
+        method = (
+            _str_arg(args, "method", required=False, default="")
+            or getattr(request, "method", "GET")
+            or "GET"
+        ).upper()
+        path = _str_arg(
+            args, "path", required=False, default=getattr(request, "path", "/") or "/"
+        )
+        headers = dict(getattr(request, "headers", {}) or {})
+        headers.update(_str_map_arg(args, "headers"))
+        # Hop-by-hop and length headers are recomputed by the client; copying
+        # them from a captured request produces malformed traffic.
+        for drop in ("content-length", "transfer-encoding", "connection", "host"):
+            for key in [k for k in headers if k.lower() == drop]:
+                headers.pop(key, None)
+
+        raw_body = _str_arg(args, "body", required=False)
+        timeout = _float_arg(args, "timeout", 15.0, minimum=1.0, maximum=120.0)
+        url = _compose_url(_record_origin(request, session.target), path)
+        body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
+
+        before = len(records)
+        outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
+        replayed = (
+            None
+            if outcome["transport_error"]
+            else self._record_after_send(session, before, timeout)
+        )
+
+        return {
+            "replayed": outcome["transport_error"] is None,
+            "session_id": session.session_id,
+            "source_record_index": index,
+            "url": url,
+            "method": method,
+            "requests_remaining_in_window": remaining,
+            "original": self._summarize_record(original),
+            "record": replayed,
+            **outcome,
         }
 
     def _tool_waf_detect(self, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -733,15 +1776,49 @@ class EvilWAFMCPServer:
             "wafs": names,
         }
 
-    def _tool_origin_hunt(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        target = _str_arg(args, "target")
-        host = self._require_scope(target)
+    def _notify(self, method: str, params: Dict[str, Any]) -> None:
+        """Send a JSON-RPC notification, if the transport offers a sink.
 
-        import asyncio
+        Called from hunt threads as well as the request thread, so the sink
+        must serialize its own writes.
+        """
+        sink = self._notification_sink
+        if sink is None:
+            return
+        try:
+            sink({"jsonrpc": "2.0", "method": method, "params": params})
+        except Exception:
+            # A disconnected client must not abort work already in flight.
+            pass
 
+    def _candidate_payload(self, result: Any) -> Dict[str, Any]:
+        return {
+            "ip": result.ip,
+            "source": result.source,
+            "confidence": result.confidence,
+            "verified": bool(result.verified),
+            "cert_verified": bool(result.cert_verified),
+            "http_verified": bool(result.http_verified),
+            "cross_source_count": int(result.cross_source_count),
+            "waf_vendor": getattr(result.waf_vendor, "value", str(result.waf_vendor)),
+            "asn": result.asn,
+            "org": result.org,
+            "country": result.country,
+            "ports": list(result.ports),
+            "hostnames": list(result.hostnames),
+            "details": dict(result.details),
+        }
+
+    HUNT_CAVEAT = (
+        "Candidate confidence is heuristic. An IP that serves the target's "
+        "content may still be a CDN or shared host, so confirm ownership "
+        "before treating it as the origin."
+    )
+
+    def _make_hunter(self, host: str, args: Dict[str, Any], **extra: Any) -> Any:
         from chemistry.origin_server_ip import OriginServerIPHunter
 
-        hunter = OriginServerIPHunter(
+        return OriginServerIPHunter(
             domain=host,
             verify=_bool_arg(args, "verify", True),
             enrich=_bool_arg(args, "enrich", True),
@@ -751,37 +1828,20 @@ class EvilWAFMCPServer:
             scanner_timeout=_float_arg(
                 args, "scanner_timeout", 90.0, minimum=5.0, maximum=600.0
             ),
+            **extra,
         )
-        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
-        report = asyncio.run(hunter.hunt())
 
-        candidates = []
-        for result in report.sorted_candidates[:limit]:
-            candidates.append(
-                {
-                    "ip": result.ip,
-                    "source": result.source,
-                    "confidence": result.confidence,
-                    "verified": bool(result.verified),
-                    "cert_verified": bool(result.cert_verified),
-                    "http_verified": bool(result.http_verified),
-                    "cross_source_count": int(result.cross_source_count),
-                    "waf_vendor": getattr(
-                        result.waf_vendor, "value", str(result.waf_vendor)
-                    ),
-                    "asn": result.asn,
-                    "org": result.org,
-                    "country": result.country,
-                    "ports": list(result.ports),
-                    "hostnames": list(result.hostnames),
-                    "details": dict(result.details),
-                }
-            )
-
+    def _hunt_report_payload(
+        self, target: str, host: str, report: Any, limit: int, partial: bool
+    ) -> Dict[str, Any]:
+        candidates = [
+            self._candidate_payload(r) for r in report.sorted_candidates[:limit]
+        ]
         best = report.best_candidate
         return {
             "target": target,
             "target_host": host,
+            "partial": partial,
             "duration_seconds": round(float(report.duration), 3),
             "total_sources_checked": int(report.total_sources_checked),
             "waf_vendor": getattr(report.waf_vendor, "value", str(report.waf_vendor)),
@@ -792,10 +1852,205 @@ class EvilWAFMCPServer:
             "returned_candidates": len(candidates),
             "best_candidate_ip": best.ip if best else None,
             "candidates": candidates,
-            "caveat": "Candidate confidence is heuristic. An IP that serves the "
-            "target's content may still be a CDN or shared host, so "
-            "confirm ownership before treating it as the origin.",
+            "caveat": self.HUNT_CAVEAT,
         }
+
+    def _tool_origin_hunt_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import asyncio
+
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
+        token = args.get("progressToken")
+
+        with self._lock:
+            self._trim_finished_hunts_unlocked()
+            # The cap limits concurrency - threads and outbound fan-out - so
+            # it counts running hunts only. Finished hunts stay addressable
+            # for their results without blocking new work.
+            running = [r.hunt_id for r in self._hunts.values() if r.state == "running"]
+            if len(running) >= MAX_HUNTS:
+                raise ToolError(
+                    f"hunt cap reached: {MAX_HUNTS} hunts already running "
+                    f"({', '.join(running)}); poll or let one finish before "
+                    "starting another"
+                )
+            self._hunt_seq += 1
+            hunt_id = f"h{self._hunt_seq}"
+            run = HuntRun(hunt_id, target, host, limit)
+            self._hunts[hunt_id] = run
+
+        def on_progress(payload: Dict[str, Any]) -> None:
+            run.progress.append(payload)
+            params: Dict[str, Any] = {
+                "hunt_id": hunt_id,
+                "progress": payload["completed"],
+                "total": payload["total"],
+                "message": (
+                    f"{payload['scanner']}: {payload['outcome']} "
+                    f"({payload['results']} result(s))"
+                ),
+            }
+            if token is not None:
+                params["progressToken"] = token
+            self._notify("notifications/progress", params)
+
+        run.hunter = self._make_hunter(host, args, progress_callback=on_progress)
+
+        def worker() -> None:
+            try:
+                run.report = asyncio.run(run.hunter.hunt())
+            except Exception as exc:  # pragma: no cover - defensive
+                run.error = f"{type(exc).__name__}: {exc}"
+            finally:
+                run.finished_at = time.time()
+
+        run.thread = threading.Thread(
+            target=worker, name=f"evilwaf-hunt-{hunt_id}", daemon=True
+        )
+        run.thread.start()
+
+        return {
+            "hunt_id": hunt_id,
+            "started": True,
+            "target": target,
+            "target_host": host,
+            "scanners_total": run.hunter.scanners_total,
+            "hint": f"Poll origin_hunt_status with hunt_id {hunt_id!r}.",
+        }
+
+    def _trim_finished_hunts_unlocked(self) -> None:
+        """Bound retained finished hunts, oldest first.
+
+        Finished hunts are kept so their results stay readable, but not
+        forever: without a bound, a long-lived server accumulates every
+        report it ever produced.
+        """
+        finished = [r for r in self._hunts.values() if r.state != "running"]
+        for run in finished[: max(0, len(finished) - MAX_HUNTS)]:
+            del self._hunts[run.hunt_id]
+
+    def _tool_origin_hunt_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        hunt_id = _str_arg(args, "hunt_id")
+        run = self._hunts.get(hunt_id)
+        if run is None:
+            known = sorted(self._hunts) or ["none"]
+            raise ToolError(
+                f"unknown hunt_id {hunt_id!r}; known hunts: {', '.join(known)}"
+            )
+
+        done = int(run.hunter.scanners_done)
+        total = int(run.hunter.scanners_total)
+        # The live report accumulates as scanners settle, so a mid-run read
+        # returns real candidates rather than nothing.
+        report = run.report if run.report is not None else run.hunter.live_report
+        payload = self._hunt_report_payload(
+            run.target,
+            run.target_host,
+            report,
+            run.limit,
+            partial=run.state == "running",
+        )
+        payload.update(
+            {
+                "hunt_id": hunt_id,
+                "state": run.state,
+                "scanners_completed": done,
+                "scanners_total": total,
+                "scanners_pending": max(0, total - done),
+                "elapsed_seconds": round(
+                    (run.finished_at or time.time()) - run.started_at, 3
+                ),
+                "progress": list(run.progress),
+            }
+        )
+        if run.error is not None:
+            payload["error"] = run.error
+        return payload
+
+    def _tool_origin_hunt_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        hunts = [
+            {
+                "hunt_id": r.hunt_id,
+                "target": r.target,
+                "state": r.state,
+                "scanners_completed": int(r.hunter.scanners_done),
+                "scanners_total": int(r.hunter.scanners_total),
+                "elapsed_seconds": round(
+                    (r.finished_at or time.time()) - r.started_at, 3
+                ),
+            }
+            for r in self._hunts.values()
+        ]
+        return {
+            "count": len(hunts),
+            "running": sum(1 for h in hunts if h["state"] == "running"),
+            "max_concurrent_hunts": MAX_HUNTS,
+            "max_hunts": MAX_HUNTS,
+            "hunts": hunts,
+        }
+
+    def _tool_origin_hunt(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        import asyncio
+
+        target = _str_arg(args, "target")
+        host = self._require_scope(target)
+        limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
+        deadline = _float_arg(args, "deadline", 0.0, minimum=0.0, maximum=3600.0)
+        token = args.get("progressToken")
+
+        progress: List[Dict[str, Any]] = []
+
+        def on_progress(payload: Dict[str, Any]) -> None:
+            progress.append(payload)
+            params: Dict[str, Any] = {
+                "progress": payload["completed"],
+                "total": payload["total"],
+                "message": (
+                    f"{payload['scanner']}: {payload['outcome']} "
+                    f"({payload['results']} result(s))"
+                ),
+            }
+            if token is not None:
+                params["progressToken"] = token
+            self._notify("notifications/progress", params)
+
+        hunter = self._make_hunter(host, args, progress_callback=on_progress)
+
+        partial = False
+        if deadline > 0:
+
+            async def bounded() -> Any:
+                try:
+                    return await asyncio.wait_for(hunter.hunt(), timeout=deadline)
+                except asyncio.TimeoutError:
+                    # Returning what the scanners already correlated beats
+                    # raising and discarding it.
+                    return None
+
+            report = asyncio.run(bounded())
+            if report is None:
+                partial = True
+                report = hunter.live_report
+                report.duration = deadline
+        else:
+            report = asyncio.run(hunter.hunt())
+
+        payload = self._hunt_report_payload(target, host, report, limit, partial)
+        payload.update(
+            {
+                "scanners_completed": int(hunter.scanners_done),
+                "scanners_total": int(hunter.scanners_total),
+                "progress": progress,
+            }
+        )
+        if partial:
+            payload["partial_reason"] = (
+                f"overall deadline of {deadline}s elapsed with "
+                f"{hunter.scanners_done}/{hunter.scanners_total} scanners "
+                "settled; results are what had been correlated by then"
+            )
+        return payload
 
     def _tool_rotation_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
         payload: Dict[str, Any] = {}
@@ -880,8 +2135,13 @@ class EvilWAFMCPServer:
         return {"layer": "tls", "rotated": True, "profile": name}
 
 
+def _dumps(payload: Any) -> str:
+    """Canonical JSON for both tool results and resource contents."""
+    return json.dumps(payload, indent=2, default=str, sort_keys=True)
+
+
 def _tool_result(payload: Any, is_error: bool = False) -> Dict[str, Any]:
-    text = json.dumps(payload, indent=2, default=str, sort_keys=True)
+    text = _dumps(payload)
     result: Dict[str, Any] = {"content": [{"type": "text", "text": text}]}
     if isinstance(payload, dict):
         result["structuredContent"] = payload
@@ -906,7 +2166,21 @@ def serve(
     """Run the newline-delimited JSON-RPC stdio loop until EOF."""
     source = stdin if stdin is not None else sys.stdin
     sink = stdout if stdout is not None else sys.stdout
-    srv = server if server is not None else EvilWAFMCPServer(load_scope_from_env())
+
+    # Hunt threads emit progress notifications while the main loop may be
+    # writing a response, so every write to the shared stream is serialized.
+    write_lock = threading.Lock()
+
+    def emit(payload: Dict[str, Any]) -> None:
+        with write_lock:
+            _write(sink, payload)
+
+    if server is not None:
+        srv = server
+        if srv._notification_sink is None:
+            srv._notification_sink = emit
+    else:
+        srv = EvilWAFMCPServer(load_scope_from_env(), notification_sink=emit)
 
     for line in source:
         line = line.strip()
@@ -915,11 +2189,14 @@ def serve(
         try:
             message = json.loads(line)
         except json.JSONDecodeError as exc:
-            _write(sink, _error_response(None, PARSE_ERROR, f"invalid JSON: {exc}"))
+            emit(_error_response(None, PARSE_ERROR, f"invalid JSON: {exc}"))
             continue
         response = srv.handle_message(message)
         if response is not None:
-            _write(sink, response)
+            emit(response)
+    # The client has gone. Without this, every proxy started in the session
+    # keeps its listener bound for the lifetime of the process.
+    srv.close()
     return 0
 
 
@@ -928,7 +2205,53 @@ def _write(sink: TextIO, payload: Dict[str, Any]) -> None:
     sink.flush()
 
 
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="evilwaf-mcp",
+        description="MCP server for EvilWAF. Defaults to the stdio transport.",
+    )
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "http"),
+        default="stdio",
+        help="stdio (default) for a client that launches this as a subprocess; "
+        "http for a networked client.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="HTTP bind address (default 127.0.0.1). A non-loopback address "
+        "also needs --allow-remote.",
+    )
+    parser.add_argument(
+        "--port", type=int, default=8765, help="HTTP bind port (default 8765)."
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("EVILWAF_MCP_TOKEN"),
+        help="Bearer token clients must present. Generated and printed to "
+        "stderr when omitted. EVILWAF_MCP_TOKEN is also read.",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=[],
+        dest="allowed_origins",
+        help="Permit this Origin header value; repeatable. With none set, "
+        "only loopback origins are accepted, which is what blocks "
+        "DNS-rebinding from a browser.",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Permit a non-loopback bind. An HTTP-reachable EvilWAF is an "
+        "HTTP-reachable scanner, so this is never implied.",
+    )
+    return parser
+
+
 def main(argv: Optional[List[str]] = None) -> int:
+    args = _build_parser().parse_args(argv)
     try:
         scope = load_scope_from_env()
     except ScopeError as exc:
@@ -939,6 +2262,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             "evilwaf-mcp: warning: no authorization scope configured. Set "
             "EVILWAF_MCP_ALLOWED_TARGETS or EVILWAF_MCP_SCOPE_FILE; until then "
             "every traffic-generating tool will refuse.\n"
+        )
+    if args.transport == "http":
+        from core.mcp_http import serve_http
+
+        return serve_http(
+            host=args.host,
+            port=args.port,
+            scope=scope,
+            token=args.token,
+            allowed_origins=tuple(args.allowed_origins),
+            allow_remote=args.allow_remote,
         )
     return serve(server=EvilWAFMCPServer(scope))
 
