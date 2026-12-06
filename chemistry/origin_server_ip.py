@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple, cast
 from urllib.request import Request, urlopen
 
 import dns.query
@@ -320,7 +320,7 @@ class OriginVerifier:
                 server_hostname=self.domain,
             ) as sock:
                 cert = sock.getpeercert()
-                for san_type, san_value in cert.get("subjectAltName", []):
+                for san_type, san_value in cast(Any, cert).get("subjectAltName", []):
                     if san_type == "DNS":
                         clean = san_value.lstrip("*.")
                         if self.domain.endswith(clean) or self.domain == clean:
@@ -520,7 +520,7 @@ class SSLCertificateScanner:
                 server_hostname=self.domain,
             ) as s:
                 cert = s.getpeercert()
-                for _, san_val in cert.get("subjectAltName", []):
+                for _, san_val in cast(Any, cert).get("subjectAltName", []):
                     clean = san_val.lstrip("*.")
                     if self.domain.endswith(clean) or self.domain == clean:
                         return True
