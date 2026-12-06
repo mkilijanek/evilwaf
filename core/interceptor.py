@@ -1415,6 +1415,12 @@ class Interceptor:
 
         try:
             self._server = ThreadedHTTPServer((self._host, self._port), ProxyHandler)
+            # Resolve the address the OS actually bound. With listen_port=0 the
+            # requested port is ephemeral, so the readiness probe below and
+            # get_listen_address() must both use the real one.
+            bound = getattr(self._server, "server_address", None)
+            if isinstance(bound, tuple) and len(bound) >= 2:
+                self._host, self._port = bound[0], bound[1]
             self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
             self._thread.start()
             time.sleep(0.3)

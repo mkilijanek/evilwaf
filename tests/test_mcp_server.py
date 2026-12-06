@@ -1,0 +1,804 @@
+import io
+import json
+import os
+import sys
+import types
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from _deps import install_dependency_stubs  # noqa: E402
+
+install_dependency_stubs()
+
+from core.mcp_scope import SCOPE_ENV_VAR, TargetScope  # noqa: E402
+from core.models import (  # noqa: E402
+    InterceptedRequest,
+    InterceptedResponse,
+    ProxyRecord,
+)
+import core.mcp_server as ms  # noqa: E402
+
+
+IN_SCOPE = "target.test"
+OUT_OF_SCOPE = "https://not-authorized.example/"
+
+
+class FakeInterceptor:
+    """Stands in for core.interceptor.Interceptor over the MCP tool surface."""
+
+    def __init__(self, **kwargs):
+        self.kwargs = kwargs
+        self._host = kwargs.get("listen_host", "127.0.0.1")
+        self._port = kwargs.get("listen_port", 8080) or 45555
+        self.intercept_https = kwargs.get("intercept_https", True)
+        self.https_intercepted = 2
+        self.https_tunneled = 1
+        self.https_errors = 0
+        self.started = False
+        self.stopped = False
+        self.cleared = False
+        self._records = []
+        self.start_error = None
+
+    def start(self):
+        if self.start_error:
+            raise self.start_error
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+        self.started = False
+
+    def is_running(self):
+        return self.started
+
+    def get_listen_address(self):
+        return f"{self._host}:{self._port}"
+
+    def get_records(self):
+        return list(self._records)
+
+    def clear_records(self):
+        self.cleared = True
+        self._records = []
+
+    def get_spooled_records(self, limit=200):
+        return [{"host": "spooled.test", "blocked": True, "status_code": 403}][:limit]
+
+    def get_metrics(self):
+        return {"total_records": len(self._records), "passed_records": 1}
+
+    def export_ca_certificates(self, export_dir=None):
+        return {"ca_cert": f"{export_dir or '/tmp'}/evilwaf-ca.crt"}
+
+    def add_record(self, host="target.test", status=200, blocked=False):
+        self._records.append(
+            ProxyRecord(
+                request=InterceptedRequest(method="GET", host=host, path="/", timestamp=1.0),
+                response=InterceptedResponse(status_code=status),
+                passed=not blocked,
+                blocked=blocked,
+            )
+        )
+
+
+def make_server(scope_entries=(IN_SCOPE, "10.0.0.0/8")):
+    created = []
+
+    def factory(**kwargs):
+        inst = FakeInterceptor(**kwargs)
+        created.append(inst)
+        return inst
+
+    server = ms.EvilWAFMCPServer(
+        scope=TargetScope(list(scope_entries)), interceptor_factory=factory
+    )
+    return server, created
+
+
+def call_tool(server, name, arguments=None, msg_id=1):
+    response = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": msg_id,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        }
+    )
+    result = response["result"]
+    payload = result.get("structuredContent")
+    if payload is None:
+        payload = json.loads(result["content"][0]["text"])
+    return result.get("isError", False), payload
+
+
+class ArgumentCoercionTest(unittest.TestCase):
+    def test_str_arg(self):
+        self.assertEqual(ms._str_arg({"a": "x"}, "a"), "x")
+        self.assertEqual(ms._str_arg({}, "a", required=False, default="d"), "d")
+        self.assertEqual(ms._str_arg({"a": None}, "a", required=False, default="d"), "d")
+        with self.assertRaises(ms.ToolError):
+            ms._str_arg({}, "a")
+        with self.assertRaises(ms.ToolError):
+            ms._str_arg({"a": 5}, "a")
+
+    def test_int_arg(self):
+        self.assertEqual(ms._int_arg({"a": 7}, "a", 1), 7)
+        self.assertEqual(ms._int_arg({}, "a", 1), 1)
+        self.assertEqual(ms._int_arg({"a": None}, "a", 3), 3)
+        with self.assertRaises(ms.ToolError):
+            ms._int_arg({"a": True}, "a", 1)
+        with self.assertRaises(ms.ToolError):
+            ms._int_arg({"a": "x"}, "a", 1)
+        with self.assertRaises(ms.ToolError):
+            ms._int_arg({"a": 0}, "a", 1, minimum=1)
+        with self.assertRaises(ms.ToolError):
+            ms._int_arg({"a": 99}, "a", 1, maximum=10)
+
+    def test_bool_arg(self):
+        self.assertTrue(ms._bool_arg({"a": True}, "a", False))
+        self.assertFalse(ms._bool_arg({}, "a", False))
+        self.assertTrue(ms._bool_arg({"a": None}, "a", True))
+        with self.assertRaises(ms.ToolError):
+            ms._bool_arg({"a": "yes"}, "a", False)
+
+    def test_float_arg(self):
+        self.assertEqual(ms._float_arg({"a": 2}, "a", 1.0), 2.0)
+        self.assertEqual(ms._float_arg({}, "a", 1.5), 1.5)
+        self.assertEqual(ms._float_arg({"a": None}, "a", 1.5), 1.5)
+        with self.assertRaises(ms.ToolError):
+            ms._float_arg({"a": True}, "a", 1.0)
+        with self.assertRaises(ms.ToolError):
+            ms._float_arg({"a": "x"}, "a", 1.0)
+        with self.assertRaises(ms.ToolError):
+            ms._float_arg({"a": 1.0}, "a", 1.0, minimum=5.0)
+        with self.assertRaises(ms.ToolError):
+            ms._float_arg({"a": 9.0}, "a", 1.0, maximum=5.0)
+
+
+class ProtocolTest(unittest.TestCase):
+    def test_initialize_echoes_supported_version(self):
+        server, _ = make_server()
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05"}}
+        )
+        self.assertEqual(resp["result"]["protocolVersion"], "2024-11-05")
+        self.assertEqual(resp["result"]["serverInfo"]["name"], "evilwaf")
+        self.assertIn("scope", resp["result"]["instructions"])
+
+    def test_initialize_falls_back_for_unknown_version(self):
+        server, _ = make_server()
+        for params in ({"protocolVersion": "1999-01-01"}, {"protocolVersion": 7}, {}):
+            resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}
+            )
+            self.assertEqual(resp["result"]["protocolVersion"], ms.PROTOCOL_VERSION)
+
+    def test_ping(self):
+        server, _ = make_server()
+        resp = server.handle_message({"jsonrpc": "2.0", "id": 9, "method": "ping"})
+        self.assertEqual(resp["result"], {})
+
+    def test_notifications_return_nothing(self):
+        server, _ = make_server()
+        self.assertIsNone(
+            server.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        self.assertTrue(server._initialized)
+        self.assertIsNone(server.handle_message({"jsonrpc": "2.0", "method": "other"}))
+        self.assertIsNone(server.handle_message({"jsonrpc": "2.0"}))
+        self.assertIsNone(server.handle_message({"jsonrpc": "2.0", "method": "x", "params": 5}))
+
+    def test_malformed_requests(self):
+        server, _ = make_server()
+        self.assertEqual(
+            server.handle_message(["not", "an", "object"])["error"]["code"],
+            ms.INVALID_REQUEST,
+        )
+        self.assertEqual(
+            server.handle_message({"jsonrpc": "2.0", "id": 1})["error"]["code"],
+            ms.INVALID_REQUEST,
+        )
+        self.assertEqual(
+            server.handle_message(
+                {"jsonrpc": "2.0", "id": 1, "method": "ping", "params": 5}
+            )["error"]["code"],
+            ms.INVALID_PARAMS,
+        )
+        self.assertEqual(
+            server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "nope"})["error"]["code"],
+            ms.METHOD_NOT_FOUND,
+        )
+
+    def test_handler_tool_error_becomes_invalid_params(self):
+        server, _ = make_server()
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": 5}}
+        )
+        self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
+
+    def test_tools_list_schemas_are_wellformed(self):
+        server, _ = make_server()
+        tools = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+        )["result"]["tools"]
+        names = {t["name"] for t in tools}
+        self.assertIn("scope_describe", names)
+        self.assertIn("proxy_start", names)
+        self.assertIn("origin_hunt", names)
+        for tool in tools:
+            self.assertTrue(tool["description"])
+            schema = tool["inputSchema"]
+            self.assertEqual(schema["type"], "object")
+            self.assertFalse(schema["additionalProperties"])
+            for required in schema["required"]:
+                self.assertIn(required, schema["properties"])
+            self.assertIn("readOnlyHint", tool["annotations"])
+
+    def test_unknown_and_malformed_tool_calls(self):
+        server, _ = make_server()
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "nope", "arguments": {}}}
+        )
+        self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
+        resp = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+             "params": {"name": "proxy_status", "arguments": 5}}
+        )
+        self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
+
+    def test_unexpected_tool_exception_is_reported_with_traceback(self):
+        server, _ = make_server()
+        schema, _impl = server._tools["proxy_status"]
+        server._tools["proxy_status"] = (schema, lambda args: (_ for _ in ()).throw(RuntimeError("boom")))
+        is_error, payload = call_tool(server, "proxy_status")
+        self.assertTrue(is_error)
+        self.assertIn("RuntimeError: boom", payload["error"])
+        self.assertIn("traceback", payload)
+
+
+class ScopeToolTest(unittest.TestCase):
+    def test_describe_reports_entries(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(server, "scope_describe")
+        self.assertFalse(is_error)
+        self.assertTrue(payload["scope_configured"])
+        self.assertEqual(payload["scope_entries"], [IN_SCOPE, "10.0.0.0/8"])
+        self.assertNotIn("notice", payload)
+
+    def test_describe_tests_a_target(self):
+        server, _ = make_server()
+        _, payload = call_tool(server, "scope_describe", {"target": f"https://{IN_SCOPE}/a"})
+        self.assertTrue(payload["allowed"])
+        _, payload = call_tool(server, "scope_describe", {"target": OUT_OF_SCOPE})
+        self.assertFalse(payload["allowed"])
+        self.assertIn("not in the authorized scope", payload["reason"])
+
+    def test_describe_warns_when_scope_unset(self):
+        server, _ = make_server(scope_entries=())
+        _, payload = call_tool(server, "scope_describe")
+        self.assertFalse(payload["scope_configured"])
+        self.assertIn("No authorization scope is configured", payload["notice"])
+
+    def test_default_scope_is_empty(self):
+        self.assertTrue(ms.EvilWAFMCPServer().scope.is_empty())
+
+    def test_every_outbound_tool_refuses_out_of_scope(self):
+        server, created = make_server()
+        for name in ("proxy_start", "waf_detect", "origin_hunt"):
+            is_error, payload = call_tool(server, name, {"target": OUT_OF_SCOPE})
+            self.assertTrue(is_error, name)
+            self.assertIn("authorization scope refused target", payload["error"])
+        self.assertEqual(created, [])
+
+    def test_proxy_start_also_scopes_override_ip(self):
+        server, created = make_server()
+        is_error, payload = call_tool(
+            server, "proxy_start", {"target": IN_SCOPE, "override_ip": "203.0.113.9"}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("authorization scope refused target", payload["error"])
+        self.assertEqual(created, [])
+
+
+class ProxyToolTest(unittest.TestCase):
+    def test_start_status_and_duplicate_guard(self):
+        server, created = make_server()
+        is_error, payload = call_tool(
+            server, "proxy_start",
+            {"target": f"http://{IN_SCOPE}:8080/app", "listen_port": 0,
+             "intercept_https": False, "override_ip": "10.1.2.3",
+             "record_limit": 5000, "record_spool_path": "/tmp/spool.jsonl"},
+        )
+        self.assertFalse(is_error)
+        self.assertTrue(payload["started"])
+        self.assertEqual(payload["target_host"], IN_SCOPE)
+        self.assertEqual(payload["override_ip"], "10.1.2.3")
+        self.assertIn("--proxy", payload["hint"])
+        self.assertEqual(created[0].kwargs["record_limit"], 5000)
+        self.assertEqual(created[0].kwargs["record_spool_path"], "/tmp/spool.jsonl")
+        self.assertEqual(created[0].kwargs["target_host"], IN_SCOPE)
+
+        _, status = call_tool(server, "proxy_status")
+        self.assertTrue(status["running"])
+        self.assertEqual(status["https_intercepted"], 2)
+
+        is_error, dup = call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("already running", dup["error"])
+        self.assertEqual(len(created), 1)
+
+    def test_start_propagates_bind_failure(self):
+        server, created = make_server()
+
+        def failing_factory(**kwargs):
+            inst = FakeInterceptor(**kwargs)
+            inst.start_error = RuntimeError("Failed to start proxy: port busy")
+            created.append(inst)
+            return inst
+
+        server._interceptor_factory = failing_factory
+        is_error, payload = call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("port busy", payload["error"])
+        _, status = call_tool(server, "proxy_status")
+        self.assertFalse(status["running"])
+
+    def test_restart_after_stop_is_allowed(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        call_tool(server, "proxy_stop")
+        is_error, payload = call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertTrue(payload["started"])
+        self.assertEqual(len(created), 2)
+
+    def test_status_and_record_tools_without_session(self):
+        server, _ = make_server()
+        _, status = call_tool(server, "proxy_status")
+        self.assertEqual(status, {"running": False, "target": None})
+
+        _, stopped = call_tool(server, "proxy_stop")
+        self.assertFalse(stopped["stopped"])
+        self.assertIn("no proxy session", stopped["reason"])
+
+        for name in ("proxy_get_records", "proxy_get_metrics",
+                     "proxy_clear_records", "proxy_export_ca"):
+            is_error, payload = call_tool(server, name)
+            self.assertTrue(is_error, name)
+            self.assertIn("call proxy_start first", payload["error"])
+
+    def test_records_filtering_limit_and_spool(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        interceptor = created[0]
+        interceptor.add_record(status=200, blocked=False)
+        interceptor.add_record(status=403, blocked=True)
+        interceptor.add_record(status=200, blocked=False)
+
+        _, payload = call_tool(server, "proxy_get_records")
+        self.assertEqual(payload["total_in_memory"], 3)
+        self.assertEqual(payload["returned"], 3)
+        self.assertNotIn("spooled_records", payload)
+
+        _, payload = call_tool(server, "proxy_get_records", {"limit": 1})
+        self.assertEqual(payload["returned"], 1)
+
+        _, payload = call_tool(server, "proxy_get_records", {"only_blocked": True})
+        self.assertEqual(payload["returned"], 1)
+        self.assertEqual(payload["records"][0]["status_code"], 403)
+
+        _, payload = call_tool(
+            server, "proxy_get_records", {"include_spooled": True, "only_blocked": True}
+        )
+        self.assertEqual(payload["spooled_returned"], 1)
+        _, payload = call_tool(server, "proxy_get_records", {"include_spooled": True})
+        self.assertEqual(payload["spooled_returned"], 1)
+
+    def test_records_reject_out_of_range_limit(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        is_error, payload = call_tool(server, "proxy_get_records", {"limit": 9999})
+        self.assertTrue(is_error)
+        self.assertIn("must be <= 500", payload["error"])
+
+    def test_metrics_clear_and_export(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        created[0].add_record()
+
+        _, metrics = call_tool(server, "proxy_get_metrics")
+        self.assertEqual(metrics["total_records"], 1)
+        self.assertTrue(metrics["running"])
+        self.assertEqual(metrics["target"], IN_SCOPE)
+
+        _, cleared = call_tool(server, "proxy_clear_records")
+        self.assertEqual(cleared["cleared"], 1)
+        self.assertTrue(created[0].cleared)
+
+        _, exported = call_tool(server, "proxy_export_ca", {"export_dir": "/tmp/ca"})
+        self.assertEqual(exported["exported"]["ca_cert"], "/tmp/ca/evilwaf-ca.crt")
+        self.assertIn("Trust the CA", exported["hint"])
+        _, exported = call_tool(server, "proxy_export_ca")
+        self.assertIn("/tmp/evilwaf-ca.crt", exported["exported"]["ca_cert"])
+
+    def test_metrics_tolerates_empty_metrics(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        created[0].get_metrics = lambda: None
+        _, metrics = call_tool(server, "proxy_get_metrics")
+        self.assertEqual(metrics["target"], IN_SCOPE)
+
+    def test_export_ca_tolerates_empty_result(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        created[0].export_ca_certificates = lambda export_dir=None: None
+        _, exported = call_tool(server, "proxy_export_ca")
+        self.assertEqual(exported["exported"], {})
+
+    def test_stop_reports_previous_state(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        _, payload = call_tool(server, "proxy_stop")
+        self.assertTrue(payload["stopped"])
+        self.assertTrue(payload["was_running"])
+        self.assertEqual(payload["target"], IN_SCOPE)
+        self.assertTrue(created[0].stopped)
+
+    def test_real_interceptor_factory_is_used_by_default(self):
+        server = ms.EvilWAFMCPServer(scope=TargetScope([IN_SCOPE]))
+        with mock.patch("core.interceptor.create_interceptor") as factory:
+            factory.return_value = FakeInterceptor(listen_host="127.0.0.1", listen_port=1)
+            is_error, payload = call_tool(server, "proxy_start", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertTrue(payload["started"])
+        factory.assert_called_once()
+
+
+class WAFToolTest(unittest.TestCase):
+    def _fake_requests(self, status=403, headers=None, body="blocked",
+                       raise_exc=None, cookies=None):
+        module = types.ModuleType("requests")
+
+        class RequestException(Exception):
+            pass
+
+        module.RequestException = RequestException
+
+        class Resp:
+            def __init__(self):
+                self.status_code = status
+                self.headers = headers or {"Server": "cloudflare", "CF-RAY": "abc"}
+                self.text = body
+                self.cookies = {"__cfduid": "x"} if cookies is None else cookies
+
+        def get(url, timeout=None, allow_redirects=None):
+            if raise_exc:
+                raise RequestException(raise_exc)
+            return Resp()
+
+        module.get = get
+        return module, RequestException
+
+    def test_detect_reports_findings(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests()
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertEqual(payload["url"], f"https://{IN_SCOPE}")
+        self.assertEqual(payload["status_code"], 403)
+        self.assertGreater(payload["signature_count"], 0)
+        self.assertIsInstance(payload["wafs_detected"], list)
+
+    def test_detect_keeps_explicit_scheme(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests(
+            status=200, headers={"Content-Type": "text/html"}, body="ok", cookies={}
+        )
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            _, payload = call_tool(
+                server, "waf_detect", {"target": f"http://{IN_SCOPE}/login"}
+            )
+        self.assertEqual(payload["url"], f"http://{IN_SCOPE}/login")
+        self.assertIsNone(payload["waf_summary"])
+
+    def test_detect_surfaces_request_failure(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests(raise_exc="connection refused")
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertTrue(is_error)
+        self.assertIn("connection refused", payload["error"])
+
+    def test_detect_requires_target(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(server, "waf_detect", {})
+        self.assertTrue(is_error)
+        self.assertIn("missing required argument", payload["error"])
+
+    def test_list_signatures(self):
+        server, _ = make_server()
+        _, payload = call_tool(server, "waf_list_signatures")
+        self.assertEqual(payload["count"], len(payload["wafs"]))
+        self.assertGreater(payload["count"], 10)
+
+        first = payload["wafs"][0]
+        _, detail = call_tool(server, "waf_list_signatures", {"waf_name": first})
+        self.assertEqual(detail["waf_name"], first)
+        self.assertTrue(detail["info"])
+
+        is_error, missing = call_tool(
+            server, "waf_list_signatures", {"waf_name": "no-such-waf"}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("unknown WAF id", missing["error"])
+
+
+class OriginToolTest(unittest.TestCase):
+    def _fake_report(self):
+        origin = types.SimpleNamespace(
+            ip="203.0.113.10",
+            source="dns_history:viewdns",
+            confidence=0.85,
+            verified=True,
+            cert_verified=True,
+            http_verified=False,
+            cross_source_count=2,
+            waf_vendor=types.SimpleNamespace(value="cloudflare"),
+            asn="AS64496",
+            org="Example Hosting",
+            country="DE",
+            ports=[80, 443],
+            hostnames=["origin.target.test"],
+            details={"sources": ["dns_history"]},
+        )
+        return types.SimpleNamespace(
+            target=IN_SCOPE,
+            origin_candidates=[origin],
+            sorted_candidates=[origin],
+            best_candidate=origin,
+            waf_vendor=types.SimpleNamespace(value="cloudflare"),
+            waf_names=["Cloudflare"],
+            total_sources_checked=10,
+            duration=12.3456,
+            source_stats={"dns_history": 1},
+            verified_ips=["203.0.113.10"],
+        )
+
+    def test_hunt_returns_ranked_candidates(self):
+        server, _ = make_server()
+        report = self._fake_report()
+        hunter_cls = mock.Mock()
+        hunter_cls.return_value = types.SimpleNamespace(hunt=mock.Mock())
+
+        with mock.patch("chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls), \
+             mock.patch("asyncio.run", return_value=report):
+            is_error, payload = call_tool(
+                server, "origin_hunt",
+                {"target": f"https://{IN_SCOPE}/", "verify": False, "enrich": False,
+                 "scanner_concurrency": 2, "scanner_timeout": 30, "limit": 5},
+            )
+
+        self.assertFalse(is_error)
+        self.assertEqual(payload["target_host"], IN_SCOPE)
+        self.assertEqual(payload["duration_seconds"], 12.346)
+        self.assertEqual(payload["waf_vendor"], "cloudflare")
+        self.assertEqual(payload["best_candidate_ip"], "203.0.113.10")
+        self.assertEqual(payload["returned_candidates"], 1)
+        self.assertIn("heuristic", payload["caveat"])
+        candidate = payload["candidates"][0]
+        self.assertEqual(candidate["asn"], "AS64496")
+        self.assertEqual(candidate["ports"], [80, 443])
+        kwargs = hunter_cls.call_args.kwargs
+        self.assertEqual(kwargs["domain"], IN_SCOPE)
+        self.assertFalse(kwargs["verify"])
+        self.assertEqual(kwargs["scanner_concurrency"], 2)
+        self.assertEqual(kwargs["scanner_timeout"], 30.0)
+
+    def test_hunt_handles_no_candidates_and_plain_enums(self):
+        server, _ = make_server()
+        report = types.SimpleNamespace(
+            target=IN_SCOPE, origin_candidates=[], sorted_candidates=[],
+            best_candidate=None, waf_vendor="unknown", waf_names=[],
+            total_sources_checked=3, duration=1.0, source_stats={}, verified_ips=[],
+        )
+        with mock.patch("chemistry.origin_server_ip.OriginServerIPHunter"), \
+             mock.patch("asyncio.run", return_value=report):
+            _, payload = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
+        self.assertIsNone(payload["best_candidate_ip"])
+        self.assertEqual(payload["candidates"], [])
+        self.assertEqual(payload["waf_vendor"], "unknown")
+
+    def test_hunt_rejects_bad_bounds(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(
+            server, "origin_hunt", {"target": IN_SCOPE, "scanner_timeout": 1}
+        )
+        self.assertTrue(is_error)
+        self.assertIn("must be >= 5", payload["error"])
+
+
+class RotationToolTest(unittest.TestCase):
+    def test_status_collects_all_layers(self):
+        server, _ = make_server()
+        _, payload = call_tool(server, "rotation_status")
+        self.assertIn("tor", payload)
+        self.assertIn("tcp", payload)
+        self.assertIn("tls", payload)
+
+    def test_status_reports_unavailable_layers(self):
+        server, _ = make_server()
+        with mock.patch("chemistry.tor_rotator.TorRotator", side_effect=RuntimeError("no tor")), \
+             mock.patch("chemistry.tcp_options.TCPOptionsManipulator", side_effect=RuntimeError("no scapy")), \
+             mock.patch("chemistry.tls_rotator.TLSFingerprinter", side_effect=RuntimeError("no tls")):
+            _, payload = call_tool(server, "rotation_status")
+        for layer, msg in (("tor", "no tor"), ("tcp", "no scapy"), ("tls", "no tls")):
+            self.assertFalse(payload[layer]["available"])
+            self.assertIn(msg, payload[layer]["error"])
+
+    def test_rotate_requires_known_layer(self):
+        server, _ = make_server()
+        is_error, payload = call_tool(server, "rotation_rotate", {"layer": "quantum"})
+        self.assertTrue(is_error)
+        self.assertIn("must be one of", payload["error"])
+
+    def test_rotate_tor(self):
+        server, _ = make_server()
+        fake = mock.Mock()
+        fake.rotate_circuit.return_value = True
+        fake.get_stats.return_value = {"rotations": 1}
+        with mock.patch("chemistry.tor_rotator.TorRotator", return_value=fake):
+            _, payload = call_tool(server, "rotation_rotate", {"layer": "tor"})
+        self.assertTrue(payload["rotated"])
+        self.assertEqual(payload["stats"], {"rotations": 1})
+
+    def test_rotate_tor_with_verification(self):
+        server, _ = make_server()
+        fake = mock.Mock()
+        fake.rotate_and_verify.return_value = (True, "198.51.100.7")
+        fake.get_stats.return_value = {}
+        with mock.patch("chemistry.tor_rotator.TorRotator", return_value=fake):
+            _, payload = call_tool(
+                server, "rotation_rotate", {"layer": "tor", "verify": True}
+            )
+        self.assertEqual(payload["exit_ip"], "198.51.100.7")
+        fake.rotate_and_verify.assert_called_once()
+
+    def test_rotate_tcp_next_and_named(self):
+        server, _ = make_server()
+        fake = mock.Mock()
+        fake.rotate.return_value = {"name": "chrome"}
+        fake.get_profile.return_value = {"name": "firefox"}
+        with mock.patch("chemistry.tcp_options.TCPOptionsManipulator", return_value=fake):
+            _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
+            self.assertEqual(payload["profile"], {"name": "chrome"})
+            _, payload = call_tool(
+                server, "rotation_rotate", {"layer": "tcp", "profile": "firefox"}
+            )
+            self.assertEqual(payload["profile"], {"name": "firefox"})
+
+    def test_rotate_tcp_tolerates_empty_profile(self):
+        server, _ = make_server()
+        fake = mock.Mock()
+        fake.rotate.return_value = None
+        with mock.patch("chemistry.tcp_options.TCPOptionsManipulator", return_value=fake):
+            _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
+        self.assertEqual(payload["profile"], {})
+
+    def test_rotate_tls_next_and_named(self):
+        server, _ = make_server()
+        fake = mock.Mock()
+        fake.rotate.return_value = (object(), "chrome_120")
+        fake.get_session.return_value = object()
+        with mock.patch("chemistry.tls_rotator.TLSFingerprinter", return_value=fake):
+            _, payload = call_tool(server, "rotation_rotate", {"layer": "tls"})
+            self.assertEqual(payload["profile"], "chrome_120")
+            _, payload = call_tool(
+                server, "rotation_rotate", {"layer": "tls", "profile": "safari_17"}
+            )
+            self.assertEqual(payload["profile"], "safari_17")
+            fake.get_session.assert_called_once_with("safari_17")
+
+
+class ResultEncodingTest(unittest.TestCase):
+    def test_tool_result_shapes(self):
+        result = ms._tool_result({"a": 1})
+        self.assertEqual(result["structuredContent"], {"a": 1})
+        self.assertEqual(json.loads(result["content"][0]["text"]), {"a": 1})
+        self.assertNotIn("isError", result)
+
+        err = ms._tool_result({"error": "x"}, is_error=True)
+        self.assertTrue(err["isError"])
+
+        listed = ms._tool_result([1, 2])
+        self.assertNotIn("structuredContent", listed)
+        self.assertEqual(json.loads(listed["content"][0]["text"]), [1, 2])
+
+    def test_tool_result_serializes_unjsonable_values(self):
+        result = ms._tool_result({"obj": object()})
+        self.assertIn("object object", result["content"][0]["text"])
+
+    def test_error_response_shape(self):
+        err = ms._error_response(3, ms.INTERNAL_ERROR, "bad")
+        self.assertEqual(err, {"jsonrpc": "2.0", "id": 3,
+                               "error": {"code": ms.INTERNAL_ERROR, "message": "bad"}})
+
+
+class StdioTransportTest(unittest.TestCase):
+    def test_serve_handles_requests_notifications_and_blank_lines(self):
+        server, _ = make_server()
+        stdin = io.StringIO(
+            '{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+            "\n"
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":2,"method":"tools/call",'
+            '"params":{"name":"scope_describe","arguments":{}}}\n'
+        )
+        stdout = io.StringIO()
+        self.assertEqual(ms.serve(stdin=stdin, stdout=stdout, server=server), 0)
+        lines = [json.loads(x) for x in stdout.getvalue().strip().splitlines()]
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(lines[0]["id"], 1)
+        self.assertEqual(lines[1]["id"], 2)
+
+    def test_serve_reports_parse_errors_without_dying(self):
+        server, _ = make_server()
+        stdin = io.StringIO('{bad json\n{"jsonrpc":"2.0","id":5,"method":"ping"}\n')
+        stdout = io.StringIO()
+        ms.serve(stdin=stdin, stdout=stdout, server=server)
+        lines = [json.loads(x) for x in stdout.getvalue().strip().splitlines()]
+        self.assertEqual(lines[0]["error"]["code"], ms.PARSE_ERROR)
+        self.assertEqual(lines[1]["id"], 5)
+
+    def test_serve_defaults_to_process_stdio(self):
+        server, _ = make_server()
+        stdin = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        stdout = io.StringIO()
+        with mock.patch.object(ms.sys, "stdin", stdin), \
+             mock.patch.object(ms.sys, "stdout", stdout):
+            ms.serve(server=server)
+        self.assertEqual(json.loads(stdout.getvalue())["id"], 1)
+
+    def test_serve_builds_default_server_from_env(self):
+        stdin = io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n')
+        stdout = io.StringIO()
+        with mock.patch.dict(os.environ, {SCOPE_ENV_VAR: IN_SCOPE}, clear=False):
+            ms.serve(stdin=stdin, stdout=stdout)
+        self.assertEqual(json.loads(stdout.getvalue())["id"], 1)
+
+
+class MainTest(unittest.TestCase):
+    def test_main_warns_when_scope_missing(self):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {SCOPE_ENV_VAR: ""}, clear=True), \
+             mock.patch.object(ms.sys, "stderr", stderr), \
+             mock.patch.object(ms, "serve", return_value=0) as serve:
+            self.assertEqual(ms.main([]), 0)
+        self.assertIn("no authorization scope configured", stderr.getvalue())
+        serve.assert_called_once()
+
+    def test_main_is_quiet_when_scope_present(self):
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, {SCOPE_ENV_VAR: IN_SCOPE}, clear=True), \
+             mock.patch.object(ms.sys, "stderr", stderr), \
+             mock.patch.object(ms, "serve", return_value=0):
+            self.assertEqual(ms.main(), 0)
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_main_reports_unreadable_scope_file(self):
+        stderr = io.StringIO()
+        with mock.patch.dict(
+            os.environ, {"EVILWAF_MCP_SCOPE_FILE": "/nonexistent/scope.txt"}, clear=True
+        ), mock.patch.object(ms.sys, "stderr", stderr):
+            self.assertEqual(ms.main(), 2)
+        self.assertIn("cannot read scope file", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
