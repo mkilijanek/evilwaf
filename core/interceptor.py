@@ -44,6 +44,7 @@ from chemistry.tcp_options import TCPOptionsManipulator
 from chemistry.tls_rotator import TLSFingerprinter
 from chemistry.tor_rotator import TorRotator
 from chemistry.proxy_rotator import ProxyRotator
+from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
 from core.models import AdvisorDecision, InterceptedRequest, InterceptedResponse, ProxyRecord
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
 from core.record_store import RecordStore
@@ -699,13 +700,15 @@ class H2SessionHandler:
             return self._handle_h1_to_h1()
 
     def _handle_h2_to_h2(self) -> List[ProxyRecord]:
-        records = []
+        records: "_deque[ProxyRecord]" = _deque(maxlen=MAX_RETAINED_RECORDS)
         client_h2 = self._make_client_h2()
         server_h2 = self._make_server_h2()
         if not client_h2 or not server_h2:
             return self._relay_raw()
 
-        pending: Dict[int, Dict] = {}
+        pending = StreamTable()
+        response_store = StreamTable()
+        reset_events = getattr(h2.events, "StreamReset", ())
 
         def pump_client():
             while True:
@@ -714,11 +717,7 @@ class H2SessionHandler:
                     break
                 for ev in events:
                     if isinstance(ev, h2.events.RequestReceived):
-                        pending[ev.stream_id] = {
-                            "headers": dict(ev.headers),
-                            "body": b"",
-                            "done": False,
-                        }
+                        pending.open(ev.stream_id, dict(ev.headers))
                         server_stream_id = ev.stream_id
                         try:
                             server_h2.send_headers(
@@ -731,8 +730,7 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
-                        if sid in pending:
-                            pending[sid]["body"] += ev.data
+                        pending.append_body(sid, ev.data)
                         try:
                             client_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
                             client_h2._flush()
@@ -745,13 +743,16 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
-                        if sid in pending:
-                            pending[sid]["done"] = True
+                        pending.mark_done(sid)
                         try:
                             server_h2.conn.end_stream(sid)
                             server_h2._flush()
                         except Exception:
                             pass
+
+                    elif isinstance(ev, reset_events):
+                        pending.pop(ev.stream_id)
+                        response_store.pop(ev.stream_id)
 
                     elif isinstance(ev, h2.events.WindowUpdated):
                         pass
@@ -760,7 +761,6 @@ class H2SessionHandler:
                         return
 
         def pump_server():
-            response_store: Dict[int, Dict] = {}
             while True:
                 events = server_h2.recv_events(timeout=30)
                 if not events:
@@ -768,10 +768,7 @@ class H2SessionHandler:
                 for ev in events:
                     if isinstance(ev, h2.events.ResponseReceived):
                         sid = ev.stream_id
-                        response_store[sid] = {
-                            "headers": dict(ev.headers),
-                            "body": b"",
-                        }
+                        response_store.open(sid, dict(ev.headers))
                         try:
                             client_h2.send_headers(
                                 sid,
@@ -783,8 +780,7 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
-                        if sid in response_store:
-                            response_store[sid]["body"] += ev.data
+                        response_store.append_body(sid, ev.data)
                         try:
                             server_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
                             server_h2._flush()
@@ -797,9 +793,9 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
-                        if sid in response_store and sid in pending:
-                            req_info = pending[sid]
-                            resp_info = response_store[sid]
+                        req_info = pending.pop(sid)
+                        resp_info = response_store.pop(sid)
+                        if req_info is not None and resp_info is not None:
                             status = int(resp_info["headers"].get(":status", 0))
                             req = InterceptedRequest(
                                 timestamp=time.time(),
@@ -840,6 +836,10 @@ class H2SessionHandler:
                         except Exception:
                             pass
 
+                    elif isinstance(ev, reset_events):
+                        pending.pop(ev.stream_id)
+                        response_store.pop(ev.stream_id)
+
                     elif isinstance(ev, h2.events.ConnectionTerminated):
                         return
 
@@ -858,7 +858,7 @@ class H2SessionHandler:
             server_h2.close()
         except Exception:
             pass
-        return records
+        return list(records)
 
     def _handle_h1_to_h1(self) -> List[ProxyRecord]:
         records = []
