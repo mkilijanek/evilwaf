@@ -1,5 +1,6 @@
-import sys
+import types
 import unittest
+from unittest import mock
 
 from _deps import install_dependency_stubs
 from tls_client_identifiers import SUPPORTED_CLIENT_IDENTIFIERS
@@ -7,7 +8,12 @@ from tls_client_identifiers import SUPPORTED_CLIENT_IDENTIFIERS
 install_dependency_stubs()
 
 import tls_client  # noqa: E402
-from chemistry.tls_rotator import TLSFingerprinter  # noqa: E402
+import chemistry.tls_rotator as tls_rotator  # noqa: E402
+from chemistry.tls_rotator import (  # noqa: E402
+    TLSFingerprinter,
+    TLSIdentifierError,
+    library_identifiers,
+)
 
 
 def rotator_identifiers():
@@ -26,6 +32,58 @@ class RotatorIdentifierContract(unittest.TestCase):
         for identifier in sorted(rotator_identifiers()):
             with self.subTest(identifier=identifier):
                 tls_client.Session(client_identifier=identifier)
+
+
+def fake_settings(names):
+    return types.SimpleNamespace(CLIENT_IDENTIFIERS=tuple(names))
+
+
+class StartupIdentifierValidation(unittest.TestCase):
+    def test_no_published_set_means_no_validation(self):
+        with mock.patch.object(
+            tls_rotator.tls_client, "settings", types.SimpleNamespace(), create=True
+        ):
+            self.assertIsNone(library_identifiers())
+            TLSFingerprinter()
+
+    def test_library_without_settings_module_is_skipped(self):
+        with mock.patch.object(tls_rotator, "tls_client", types.SimpleNamespace()):
+            self.assertIsNone(library_identifiers())
+            TLSFingerprinter()
+
+    def test_all_identifiers_supported_passes(self):
+        settings = fake_settings(rotator_identifiers())
+        with mock.patch.object(
+            tls_rotator.tls_client, "settings", settings, create=True
+        ):
+            self.assertEqual(library_identifiers(), frozenset(rotator_identifiers()))
+            TLSFingerprinter()
+
+    def test_unknown_identifier_fails_at_startup_with_names(self):
+        supported = sorted(rotator_identifiers() - {"chrome_116", "safari_17_0"})
+        with mock.patch.object(
+            tls_rotator.tls_client, "settings", fake_settings(supported), create=True
+        ):
+            with self.assertRaises(TLSIdentifierError) as ctx:
+                TLSFingerprinter()
+        message = str(ctx.exception)
+        self.assertIn("chrome_116", message)
+        self.assertIn("safari_17_0", message)
+        self.assertNotIn("firefox_121", message)
+
+    def test_custom_profile_identifiers_are_checked(self):
+        fp = TLSFingerprinter()
+        fp.custom_profiles = [
+            {"name": "x", "client_identifier": "chrome_999"}
+        ]
+        with mock.patch.object(
+            tls_rotator.tls_client,
+            "settings",
+            fake_settings(fp.identifiers),
+            create=True,
+        ):
+            with self.assertRaises(TLSIdentifierError):
+                fp.validate_identifiers()
 
 
 @unittest.skipIf(
