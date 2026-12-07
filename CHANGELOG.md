@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added record spool payload guardrails (oversized record truncation + oversized line skip on readback).
 
 ### Changed
+- **Behaviour change (security):** `export_ca_certificates` (and the MCP `proxy_export_ca` tool and CA resource) now export only the public CA certificate; the unencrypted PKCS#12 containing the CA private key is gone. Private-key export is a separate, password-required `export_ca_private_bundle` (encrypted PKCS#12, mode 0600) that is not exposed through MCP (SEC-003).
 - Certificate and CA private keys are written with `CertificateAuthority._write_secret_file`: exclusive creation with mode 0600 and an atomic rename. The process-wide `umask` is no longer modified, so concurrent certificate generation cannot weaken permissions or leave an inconsistent umask (SEC-009).
 - `TLSFingerprinter` now validates its `client_identifier` names against the installed tls-client's published set at construction and raises `TLSIdentifierError` listing the unknown names, instead of failing individual requests. Validation is skipped when the library publishes no runtime set (tls-client 1.x). Part of #81.
 - `OriginVerifier.verify_http` now counts only 2xx/3xx responses as the host serving the target; 4xx (default vhost, block pages, auth walls) no longer counts. Origins that answer 401/403 to direct-IP requests now grade `CERT_MATCH` or `UNVERIFIED` instead of `CONFIRMED`/`CONTENT_MATCH`.
