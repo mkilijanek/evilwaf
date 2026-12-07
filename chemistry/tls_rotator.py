@@ -3,6 +3,23 @@ import tls_client
 from dataclasses import dataclass, field
 from typing import Optional, Tuple, Dict, List
 
+class TLSIdentifierError(ValueError):
+    """Raised at startup when the rotator names a client_identifier the installed
+    tls-client does not recognise, instead of failing one request in N later."""
+
+
+def library_identifiers() -> Optional[frozenset]:
+    """The installed tls-client's own runtime identifier set, if it publishes one.
+
+    tls-client 2.x exposes ``settings.CLIENT_IDENTIFIERS`` and rejects anything
+    else. 1.x publishes no runtime set (its typing Literal is not the backend's
+    real list), so None means "cannot validate", not "all valid".
+    """
+    settings = getattr(tls_client, "settings", None)
+    names = getattr(settings, "CLIENT_IDENTIFIERS", None)
+    return frozenset(names) if names else None
+
+
 @dataclass
 class TLSFingerprinter:
 
@@ -108,6 +125,27 @@ class TLSFingerprinter:
             ]
         },
     ])
+
+    def __post_init__(self) -> None:
+        self.validate_identifiers()
+
+    def required_identifiers(self) -> List[str]:
+        names = list(self.identifiers)
+        names.extend(p["client_identifier"] for p in self.custom_profiles)
+        return sorted(set(names))
+
+    def validate_identifiers(self) -> None:
+        supported = library_identifiers()
+        if supported is None:
+            return
+        unknown = [n for n in self.required_identifiers() if n not in supported]
+        if unknown:
+            raise TLSIdentifierError(
+                "tls-client does not recognise these client_identifier values: "
+                + ", ".join(unknown)
+                + ". Update chemistry/tls_rotator.py to names the installed "
+                "version supports (see #81)."
+            )
 
     def _make_session(
         self,

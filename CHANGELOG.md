@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added record spool payload guardrails (oversized record truncation + oversized line skip on readback).
 
 ### Changed
+- Certificate and CA private keys are written with `CertificateAuthority._write_secret_file`: exclusive creation with mode 0600 and an atomic rename. The process-wide `umask` is no longer modified, so concurrent certificate generation cannot weaken permissions or leave an inconsistent umask (SEC-009).
+- `TLSFingerprinter` now validates its `client_identifier` names against the installed tls-client's published set at construction and raises `TLSIdentifierError` listing the unknown names, instead of failing individual requests. Validation is skipped when the library publishes no runtime set (tls-client 1.x). Part of #81.
 - `OriginVerifier.verify_http` now counts only 2xx/3xx responses as the host serving the target; 4xx (default vhost, block pages, auth walls) no longer counts. Origins that answer 401/403 to direct-IP requests now grade `CERT_MATCH` or `UNVERIFIED` instead of `CONFIRMED`/`CONTENT_MATCH`.
 - **Behaviour change:** `OriginResult.verified`, `ReconReport.verified_ips` and the MCP `verified` field now require a certificate covering the target (`CERT_MATCH` or stronger). HTTP reachability alone (`CONTENT_MATCH`) is no longer reported as verified and earns no confidence bonus; the old meaning is available as `OriginResult.has_evidence`.
 - Expanded CI type-checking scope to include `core/interceptor.py` and `chemistry/*` modules (with practical import handling).
