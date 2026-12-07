@@ -376,8 +376,8 @@ class EvilWAFMCPServer:
     def _managed_path(self, user_path: str, directory: bool) -> str:
         try:
             if directory:
-                return self._storage.resolve_dir(user_path)
-            return self._storage.resolve_file(user_path)
+                return str(self._storage.resolve_dir(user_path))
+            return str(self._storage.resolve_file(user_path))
         except (StoragePolicyError, OSError) as exc:
             raise ToolError(f"path refused by storage policy: {exc}") from exc
 
