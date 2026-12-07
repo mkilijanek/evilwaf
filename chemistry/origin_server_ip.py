@@ -1386,10 +1386,10 @@ class CrossSourceCorrelator:
                     ok, cert_ok, http_ok = vr
                     c = newly_verified[i]
                     c.record_verification(cert_ok, http_ok)
-                    if ok:
+                    if cert_ok:
                         # Only a certificate match is evidence; HTTP
                         # reachability alone earns no confidence.
-                        bonus = 0.15 if cert_ok else 0.0
+                        bonus = 0.15
                         cross_bonus     = min(self._seen[c.ip] * 0.05, 0.20)
                         c.confidence    = min(c.confidence + bonus + cross_bonus, 1.0)
                     report._update_best()

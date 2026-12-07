@@ -381,6 +381,18 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
         report_b = o.ReconReport("example.com")
         out_b = await corr2.feed([o.OriginResult("1.1.1.1", "src", 0.4)], report_b)
         self.assertTrue(out_b and out_b[0].http_verified)
+        # HTTP reachability alone neither verifies nor raises confidence,
+        # including the cross-source bonus.
+        self.assertFalse(out_b[0].verified)
+        self.assertAlmostEqual(out_b[0].confidence, 0.4)
+        verifier3 = mock.Mock()
+        verifier3.verify.return_value = (True, True, False)
+        corr3 = o.CrossSourceCorrelator(verifier3, min_sources=1)
+        out_c = await corr3.feed(
+            [o.OriginResult("2.2.2.2", "src", 0.4)], o.ReconReport("example.com")
+        )
+        self.assertTrue(out_c[0].verified)
+        self.assertGreater(out_c[0].confidence, 0.4 + 0.15 - 1e-9)
 
         h = o.OriginServerIPHunter("example.com", verify=True, enrich=True)
         h._scanners = [mock.Mock(scan=mock.AsyncMock(side_effect=Exception("x")))]
