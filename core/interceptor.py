@@ -5,6 +5,7 @@ import datetime
 import ipaddress
 import os
 import re
+import secrets
 import select
 import socket
 import ssl
@@ -86,14 +87,27 @@ class CertificateAuthority:
             self._create_ca()
 
     @staticmethod
-    @contextlib.contextmanager
-    def _umask_secret():
-        original = os.umask(0)
-        os.umask(original | 0o77)
+    def _write_secret_file(path: str, data: bytes) -> None:
+        """Write `data` to `path` with mode 0600, atomically, without umask.
+
+        The file is created exclusively with its final restrictive mode, so no
+        reader can ever see it with weaker permissions, and renamed into place
+        so a concurrent writer cannot expose a partial file. The process-wide
+        umask is left alone, so concurrent operations cannot disturb it.
+        """
+        tmp = f"{path}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp, flags, 0o600)
         try:
-            yield
-        finally:
-            os.umask(original)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
     def _create_ca(self):
         ca_key = rsa.generate_private_key(65537, 4096, default_backend())
@@ -120,15 +134,14 @@ class CertificateAuthority:
             .add_extension(x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()), critical=False)
             .sign(ca_key, hashes.SHA256(), default_backend())
         )
-        with self._umask_secret():
-            with open(self.ca_cert_path, "wb") as f:
-                f.write(ca_cert.public_bytes(serialization.Encoding.PEM))
-            with open(self.ca_key_path, "wb") as f:
-                f.write(ca_key.private_bytes(
-                    serialization.Encoding.PEM,
-                    serialization.PrivateFormat.TraditionalOpenSSL,
-                    serialization.NoEncryption()
-                ))
+        self._write_secret_file(self.ca_key_path, ca_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption()
+        ))
+        self._write_secret_file(
+            self.ca_cert_path, ca_cert.public_bytes(serialization.Encoding.PEM)
+        )
 
     def export_ca_certificates(self, export_dir: Optional[str] = None) -> Dict[str, str]:
         export_dir = export_dir or self.ca_dir
@@ -242,15 +255,12 @@ class CertificateAuthority:
         tmp = tempfile.mkdtemp(prefix="evilwaf_cert_")
         cert_path = os.path.join(tmp, "cert.pem")
         key_path = os.path.join(tmp, "key.pem")
-        with self._umask_secret():
-            with open(cert_path, "wb") as f:
-                f.write(cert.public_bytes(serialization.Encoding.PEM))
-            with open(key_path, "wb") as f:
-                f.write(host_key.private_bytes(
-                    serialization.Encoding.PEM,
-                    serialization.PrivateFormat.TraditionalOpenSSL,
-                    serialization.NoEncryption(),
-                ))
+        self._write_secret_file(key_path, host_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        ))
+        self._write_secret_file(cert_path, cert.public_bytes(serialization.Encoding.PEM))
         return cert_path, key_path
 
     def cleanup(self):
