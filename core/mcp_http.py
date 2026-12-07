@@ -278,9 +278,7 @@ def load_or_create_token_file(path: str) -> Tuple[str, bool]:
         fd = os.open(path, os.O_RDONLY | flags)
     except FileNotFoundError:
         token = generate_token()
-        wfd = os.open(
-            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, 0o600
-        )
+        wfd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, 0o600)
         with os.fdopen(wfd, "w", encoding="utf-8") as fh:
             fh.write(token + "\n")
         return token, True
@@ -385,8 +383,15 @@ def serve_http(
                 "is not written to logs"
             )
         server, resolved = build_http_server(
-            host, port, scope, token, allowed_origins, allow_remote,
-            tls_cert, tls_key, trusted_tls_termination,
+            host,
+            port,
+            scope,
+            token,
+            allowed_origins,
+            allow_remote,
+            tls_cert,
+            tls_key,
+            trusted_tls_termination,
         )
     except ValueError as exc:
         err.write(f"evilwaf-mcp: {exc}\n")
