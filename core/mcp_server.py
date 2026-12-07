@@ -31,6 +31,7 @@ import urllib.request
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
+from core.managed_storage import ManagedStorage, StoragePolicyError
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -333,8 +334,10 @@ class EvilWAFMCPServer:
         scope: Optional[TargetScope] = None,
         interceptor_factory: Optional[Callable[..., Any]] = None,
         notification_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+        storage: Optional[ManagedStorage] = None,
     ):
         self._scope = scope if scope is not None else TargetScope()
+        self._storage = storage if storage is not None else ManagedStorage()
         self._interceptor_factory = interceptor_factory
         self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
         self._session_seq = 0
@@ -369,6 +372,14 @@ class EvilWAFMCPServer:
             return self._scope.require(target)
         except ScopeError as exc:
             raise ToolError(f"authorization scope refused target: {exc}") from exc
+
+    def _managed_path(self, user_path: str, directory: bool) -> str:
+        try:
+            if directory:
+                return self._storage.resolve_dir(user_path)
+            return self._storage.resolve_file(user_path)
+        except (StoragePolicyError, OSError) as exc:
+            raise ToolError(f"path refused by storage policy: {exc}") from exc
 
     # -------------------------------------------------------------- plumbing
 
@@ -921,8 +932,10 @@ class EvilWAFMCPServer:
                     },
                     "record_spool_path": {
                         "type": "string",
-                        "description": "Optional JSONL path for records evicted "
-                        "once the in-memory cap is reached.",
+                        "description": "Optional JSONL file, relative to the managed "
+                        "storage root (EVILWAF_MCP_STORAGE_DIR), for records "
+                        "evicted once the in-memory cap is reached. Paths "
+                        "outside the root or through symlinks are refused.",
                     },
                 },
                 ["target"],
@@ -1021,7 +1034,9 @@ class EvilWAFMCPServer:
                     "session_id": session_prop,
                     "export_dir": {
                         "type": "string",
-                        "description": "Directory to write the CA material into.",
+                        "description": "Directory, relative to the managed storage root "
+                        "(EVILWAF_MCP_STORAGE_DIR), to write the CA material "
+                        "into. Paths outside the root are refused.",
                     },
                 },
                 [],
@@ -1288,6 +1303,8 @@ class EvilWAFMCPServer:
         intercept_https = _bool_arg(args, "intercept_https", True)
         record_limit = _int_arg(args, "record_limit", 20000, minimum=0)
         spool_path = _str_arg(args, "record_spool_path", required=False)
+        if spool_path:
+            spool_path = self._managed_path(spool_path, directory=False)
 
         with self._lock:
             self._reap_dead_sessions_unlocked()
@@ -1501,6 +1518,8 @@ class EvilWAFMCPServer:
     def _tool_proxy_export_ca(self, args: Dict[str, Any]) -> Dict[str, Any]:
         interceptor = self._active_interceptor(args)
         export_dir = _str_arg(args, "export_dir", required=False)
+        if export_dir:
+            export_dir = self._managed_path(export_dir, directory=True)
         paths = interceptor.export_ca_certificates(export_dir or None)
         return {
             "exported": dict(paths or {}),
