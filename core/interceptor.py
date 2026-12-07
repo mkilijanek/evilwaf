@@ -44,7 +44,13 @@ from chemistry.tcp_options import TCPOptionsManipulator
 from chemistry.tls_rotator import TLSFingerprinter
 from chemistry.tor_rotator import TorRotator
 from chemistry.proxy_rotator import ProxyRotator
-from core.models import AdvisorDecision, InterceptedRequest, InterceptedResponse, ProxyRecord
+from core.models import (
+    AdvisorDecision,
+    InterceptedRequest,
+    InterceptedResponse,
+    ProxyRecord,
+    header_pairs,
+)
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
 from core.record_store import RecordStore
 
@@ -399,6 +405,9 @@ class H1Parser:
         headers_raw = raw[:header_end]
         body = raw[header_end:]
 
+        pairs = cls.extract_header_pairs(headers_raw)
+        if cls.ambiguous_framing(pairs):
+            return b"", b""
         hdrs = cls.extract_headers(headers_raw)
         cl_str = hdrs.get("content-length", "")
         te = hdrs.get("transfer-encoding", "").lower()
@@ -464,17 +473,37 @@ class H1Parser:
             buf = buf[sz + 2:]
 
     @classmethod
-    def extract_headers(cls, raw: bytes) -> Dict[str, str]:
-        hdrs: Dict[str, str] = {}
+    def extract_header_pairs(cls, raw: bytes) -> List[Tuple[str, str]]:
+        """Header fields in wire order, repeated fields kept (name case preserved)."""
+        pairs: List[Tuple[str, str]] = []
         end = raw.find(b"\r\n\r\n")
         section = raw[:end] if end != -1 else raw
-        lines = section.split(b"\r\n")[1:]
-        for line in lines:
+        for line in section.split(b"\r\n")[1:]:
             if b":" in line:
                 k, _, v = line.partition(b":")
-                hdrs[k.decode("utf-8", errors="ignore").strip().lower()] = \
-                    v.decode("utf-8", errors="ignore").strip()
-        return hdrs
+                pairs.append((
+                    k.decode("utf-8", errors="ignore").strip(),
+                    v.decode("utf-8", errors="ignore").strip(),
+                ))
+        return pairs
+
+    @classmethod
+    def extract_headers(cls, raw: bytes) -> Dict[str, str]:
+        """Lowercase dict view (last value wins); see extract_header_pairs."""
+        return {k.lower(): v for k, v in cls.extract_header_pairs(raw)}
+
+    @staticmethod
+    def ambiguous_framing(pairs: List[Tuple[str, str]]) -> bool:
+        """True for messages whose body length cannot be determined safely
+        (request-smuggling shapes): conflicting or non-numeric Content-Length,
+        or Content-Length together with Transfer-Encoding."""
+        lengths = {v.strip() for k, v in pairs if k.lower() == "content-length"}
+        has_te = any(k.lower() == "transfer-encoding" for k, _ in pairs)
+        if lengths and has_te:
+            return True
+        if len(lengths) > 1:
+            return True
+        return any(not v.isdigit() for v in lengths)
 
     @classmethod
     def parse_request_line(cls, raw: bytes) -> Optional[Tuple[str, str, str]]:
@@ -501,16 +530,20 @@ class H1Parser:
     @classmethod
     def build_request(cls, req: InterceptedRequest) -> bytes:
         path = req.path or "/"
-        hdrs = {k: v for k, v in req.headers.items()}
-        hdrs.pop("proxy-connection", None)
-        hdrs.pop("proxy-authorization", None)
-        hdrs.pop("transfer-encoding", None)
-        hdrs["host"] = req.host if req.port in (80, 443) else f"{req.host}:{req.port}"
-        hdrs["connection"] = "close"
+        drop = {"proxy-connection", "proxy-authorization", "transfer-encoding",
+                "host", "connection"}
         if req.body:
-            hdrs["content-length"] = str(len(req.body))
+            drop.add("content-length")
+        pairs = [(k, v) for k, v in header_pairs(req.raw_headers, req.headers)
+                 if k.lower() not in drop]
+        pairs.append(
+            ("host", req.host if req.port in (80, 443) else f"{req.host}:{req.port}")
+        )
+        pairs.append(("connection", "close"))
+        if req.body:
+            pairs.append(("content-length", str(len(req.body))))
         lines = [f"{req.method} {path} HTTP/1.1".encode()]
-        for k, v in hdrs.items():
+        for k, v in pairs:
             lines.append(f"{k}: {v}".encode())
         lines += [b"", b""]
         return b"\r\n".join(lines) + req.body
@@ -520,7 +553,9 @@ class H1Parser:
         status_text = resp.status_text or "OK"
         lines = [f"HTTP/1.1 {resp.status_code} {status_text}".encode()]
         skip = {"transfer-encoding", "connection", "keep-alive"}
-        for k, v in resp.headers.items():
+        if resp.body:
+            skip.add("content-length")
+        for k, v in header_pairs(resp.raw_headers, resp.headers):
             if k.lower() not in skip:
                 lines.append(f"{k}: {v}".encode())
         lines.append(b"connection: close")
@@ -875,6 +910,7 @@ class H2SessionHandler:
                 break
             method, path, version = parsed
             hdrs = H1Parser.extract_headers(req_headers_raw)
+            raw_hdrs = H1Parser.extract_header_pairs(req_headers_raw)
 
             req = InterceptedRequest(
                 timestamp=time.time(),
@@ -884,6 +920,7 @@ class H2SessionHandler:
                 port=self.port,
                 url=f"https://{self.host}:{self.port}{path}",
                 headers=hdrs,
+                raw_headers=raw_hdrs,
                 body=req_body,
                 is_https=True,
                 http_version="1.1",
@@ -910,6 +947,7 @@ class H2SessionHandler:
                 resp.status_code = pr[1]
                 resp.status_text = pr[2]
             resp.headers = H1Parser.extract_headers(resp_headers_raw)
+            resp.raw_headers = H1Parser.extract_header_pairs(resp_headers_raw)
             resp.body = resp_body
 
             if self.callbacks.get("response"):
@@ -930,6 +968,7 @@ class H2SessionHandler:
                             resp.status_code = pr2[1]
                             resp.status_text = pr2[2]
                         resp.headers = H1Parser.extract_headers(rh2)
+                        resp.raw_headers = H1Parser.extract_header_pairs(rh2)
                         resp.body = rb2
                 except Exception:
                     pass
@@ -1116,6 +1155,7 @@ class Interceptor:
                     resp.status_code = pr[1]
                     resp.status_text = pr[2]
                 resp.headers = H1Parser.extract_headers(resp_headers_raw)
+                resp.raw_headers = H1Parser.extract_header_pairs(resp_headers_raw)
                 resp.body = resp_body
                 resp.is_https = parsed.scheme == "https"
             resp.response_time = time.time() - start
@@ -1213,6 +1253,7 @@ class Interceptor:
                 req.method = self.command
                 req.path = self.path
                 req.headers = {k.lower(): v for k, v in self.headers.items()}
+                req.raw_headers = list(self.headers.items())
                 req.host = self.headers.get("Host", "")
                 parsed = urlparse(self.path)
                 if parsed.scheme and parsed.netloc:
