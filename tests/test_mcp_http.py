@@ -93,7 +93,8 @@ class BuildServerTest(unittest.TestCase):
 
     def test_allow_remote_permits_it(self):
         server, _token = mh.build_http_server(
-            "0.0.0.0", 0, TargetScope([]), allow_remote=True
+            "0.0.0.0", 0, TargetScope([]), allow_remote=True,
+            trusted_tls_termination=True,
         )
         self.addCleanup(server.server_close)
         self.assertEqual(server.server_address[0], "0.0.0.0")
@@ -436,12 +437,12 @@ class HTTPTransportTest(unittest.TestCase):
 class ServeHTTPTest(unittest.TestCase):
     def test_a_refused_bind_exits_two_and_explains(self):
         err = _Buffer()
-        rc = mh.serve_http(host="0.0.0.0", scope=TargetScope([]), stderr=err)
+        rc = mh.serve_http(host="0.0.0.0", scope=TargetScope([]), stderr=err, token="t")
         self.assertEqual(rc, 2)
         self.assertIn("refusing to bind", err.text)
 
     def test_the_token_goes_to_stderr_and_the_loop_runs(self):
-        err = _Buffer()
+        err = _Buffer(tty=True)
         captured = {}
 
         class FakeServer:
@@ -490,12 +491,15 @@ class ServeHTTPTest(unittest.TestCase):
         with mock.patch.object(
             mh, "build_http_server", return_value=(FakeServer(), "tok")
         ):
-            mh.serve_http(scope=TargetScope([]), allow_remote=True, stderr=err)
+            mh.serve_http(
+                scope=TargetScope([]), allow_remote=True, stderr=err,
+                token="tok", trusted_tls_termination=True,
+            )
         self.assertIn("WARNING", err.text)
         self.assertIn("drive the scanner", err.text)
 
     def test_keyboard_interrupt_shuts_down_cleanly(self):
-        err = _Buffer()
+        err = _Buffer(tty=True)
         closed = {}
 
         class FakeServer:
@@ -520,14 +524,18 @@ class ServeHTTPTest(unittest.TestCase):
 
     def test_defaults_to_real_stderr(self):
         with mock.patch.object(mh.sys, "stderr", _Buffer()) as err:
-            rc = mh.serve_http(host="0.0.0.0", scope=TargetScope([]))
+            rc = mh.serve_http(host="0.0.0.0", scope=TargetScope([]), token="t")
         self.assertEqual(rc, 2)
         self.assertIn("refusing to bind", err.text)
 
 
 class _Buffer:
-    def __init__(self):
+    def __init__(self, tty=False):
         self.text = ""
+        self._tty = tty
+
+    def isatty(self):
+        return self._tty
 
     def write(self, chunk):
         self.text += chunk
