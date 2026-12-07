@@ -1762,9 +1762,7 @@ class EvilWAFMCPServer:
             response = requests.get(url, timeout=10, allow_redirects=True)
         except requests.RequestException as exc:
             _internal_error(exc, "waf_detect request")
-            raise ToolError(
-                f"request to {url} failed ({type(exc).__name__})"
-            ) from exc
+            raise ToolError(f"request to {url} failed ({type(exc).__name__})") from exc
 
         found = detector.detect_all(
             response_body=response.text,
