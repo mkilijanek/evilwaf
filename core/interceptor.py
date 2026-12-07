@@ -144,25 +144,40 @@ class CertificateAuthority:
         )
 
     def export_ca_certificates(self, export_dir: Optional[str] = None) -> Dict[str, str]:
+        """Export the public CA certificate only. Never touches the private key."""
         export_dir = export_dir or self.ca_dir
         export_path = os.path.join(export_dir, "evilwaf-ca-cert.pem")
-        p12_path = os.path.join(export_dir, "evilwaf-ca.p12")
         cer_path = os.path.join(export_dir, "evilwaf-ca.cer")
         with open(self.ca_cert_path, "rb") as f:
             ca_cert_pem = f.read()
         for p in [export_path, cer_path]:
             with open(p, "wb") as f:
                 f.write(ca_cert_pem)
-        ca_cert = x509.load_pem_x509_certificate(ca_cert_pem, default_backend())
+        return {"pem": export_path, "cer": cer_path}
+
+    def export_ca_private_bundle(
+        self, password: str | bytes, export_dir: Optional[str] = None
+    ) -> str:
+        """Export the CA certificate and private key as a password-encrypted PKCS#12.
+
+        An administrative operation, deliberately not wired to any MCP tool or
+        resource. The password is mandatory; the file is created mode 0600.
+        """
+        secret = password.encode("utf-8") if isinstance(password, str) else password
+        if not secret:
+            raise ValueError("a non-empty password is required to export the CA private key")
+        export_dir = export_dir or self.ca_dir
+        p12_path = os.path.join(export_dir, "evilwaf-ca.p12")
+        with open(self.ca_cert_path, "rb") as f:
+            ca_cert = x509.load_pem_x509_certificate(f.read(), default_backend())
         with open(self.ca_key_path, "rb") as f:
             ca_key = serialization.load_pem_private_key(f.read(), None, default_backend())
         p12_data = pkcs12.serialize_key_and_certificates(
-            name=b"EvilWAF CA", key=ca_key, cert=ca_cert,
-            cas=None, encryption_algorithm=serialization.NoEncryption()
+            name=b"EvilWAF CA", key=ca_key, cert=ca_cert, cas=None,
+            encryption_algorithm=serialization.BestAvailableEncryption(secret),
         )
-        with open(p12_path, "wb") as f:
-            f.write(p12_data)
-        return {"pem": export_path, "p12": p12_path, "cer": cer_path}
+        self._write_secret_file(p12_path, p12_data)
+        return p12_path
 
     @staticmethod
     def _asterisk_forms(hostname: str) -> List[str]:
@@ -1147,6 +1162,11 @@ class Interceptor:
 
     def export_ca_certificates(self, export_dir: Optional[str] = None) -> Dict[str, str]:
         return self.ca.export_ca_certificates(export_dir)
+
+    def export_ca_private_bundle(
+        self, password: str | bytes, export_dir: Optional[str] = None
+    ) -> str:
+        return self.ca.export_ca_private_bundle(password, export_dir)
 
     def _spill_record(self, record: ProxyRecord):
         self._record_store.spill_record(record)
