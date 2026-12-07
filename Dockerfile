@@ -20,7 +20,7 @@ ENV PYTHONUNBUFFERED=1
 ENV TERM=xterm-256color
 
 # Install system dependencies
-RUN apt-get update && apt-get install -y \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y \
     tor \
     curl \
     git \
