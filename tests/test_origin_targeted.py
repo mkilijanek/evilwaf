@@ -93,6 +93,50 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(o.socket, "create_connection", return_value=Conn()):
                 self.assertTrue(v.verify_http("8.8.8.8"))
 
+    async def test_verify_http_accepts_only_2xx_and_3xx(self):
+        v = o.OriginVerifier("example.com")
+
+        def conn_for(status_line):
+            class Conn:
+                def __init__(self):
+                    self.sent = False
+
+                def sendall(self, _):
+                    return None
+
+                def recv(self, _):
+                    if self.sent:
+                        return b""
+                    self.sent = True
+                    return status_line + b"\r\n\r\n"
+
+                def close(self):
+                    return None
+
+            return Conn
+
+        cases = {
+            b"HTTP/1.1 200 OK": True,
+            b"HTTP/1.1 204 No Content": True,
+            b"HTTP/1.1 301 Moved Permanently": True,
+            b"HTTP/1.1 399 X": True,
+            b"HTTP/1.1 199 X": False,
+            b"HTTP/1.1 400 Bad Request": False,
+            b"HTTP/1.1 401 Unauthorized": False,
+            b"HTTP/1.1 403 Forbidden": False,
+            b"HTTP/1.1 404 Not Found": False,
+            b"HTTP/1.1 503 Unavailable": False,
+        }
+        for line, expected in cases.items():
+            with self.subTest(status=line):
+                with mock.patch.object(
+                    o, "_hardened_tls_client_context", side_effect=Exception("x")
+                ):
+                    with mock.patch.object(
+                        o.socket, "create_connection", side_effect=lambda *a, **k: conn_for(line)()
+                    ):
+                        self.assertEqual(v.verify_http("8.8.8.8"), expected)
+
     async def test_waf_vendor_resolver_branches(self):
         r = o._WAFVendorResolver("example.com")
         with mock.patch.object(

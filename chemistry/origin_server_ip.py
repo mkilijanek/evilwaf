@@ -593,7 +593,9 @@ class OriginVerifier:
                     status_line = resp.split(b"\r\n")[0].decode(errors="ignore")
                     if re.match(r"HTTP/\d\.\d \d{3}", status_line):
                         code = int(status_line.split()[1])
-                        if code < 500:
+                        # Only 2xx/3xx show the host serving the name; 4xx
+                        # is typically a default vhost or a block page.
+                        if 200 <= code < 400:
                             return True
             except Exception:
                 continue
