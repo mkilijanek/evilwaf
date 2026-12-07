@@ -21,20 +21,46 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import threading
 import time
-import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
+from core.managed_storage import ManagedStorage, StoragePolicyError
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_LOG = logging.getLogger("evilwaf.mcp")
+
+
+def _internal_error(exc: BaseException, where: str = "") -> Dict[str, Any]:
+    """Sanitized description of an unexpected failure, safe to return to a client.
+
+    The full exception and traceback stay in the server log under the
+    correlation id; the caller gets only the id and the exception type, never
+    the message (which can carry local paths, URLs or credentials).
+    """
+    correlation_id = uuid.uuid4().hex[:12]
+    _LOG.error(
+        "internal error %s%s",
+        correlation_id,
+        f" in {where}" if where else "",
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return {
+        "error": "internal error",
+        "error_type": type(exc).__name__,
+        "correlation_id": correlation_id,
+    }
+
+
 SERVER_NAME = "evilwaf"
 SERVER_VERSION = "0.1.0"
 
@@ -333,8 +359,10 @@ class EvilWAFMCPServer:
         scope: Optional[TargetScope] = None,
         interceptor_factory: Optional[Callable[..., Any]] = None,
         notification_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
+        storage: Optional[ManagedStorage] = None,
     ):
         self._scope = scope if scope is not None else TargetScope()
+        self._storage = storage if storage is not None else ManagedStorage()
         self._interceptor_factory = interceptor_factory
         self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
         self._session_seq = 0
@@ -369,6 +397,14 @@ class EvilWAFMCPServer:
             return self._scope.require(target)
         except ScopeError as exc:
             raise ToolError(f"authorization scope refused target: {exc}") from exc
+
+    def _managed_path(self, user_path: str, directory: bool) -> str:
+        try:
+            if directory:
+                return str(self._storage.resolve_dir(user_path))
+            return str(self._storage.resolve_file(user_path))
+        except (StoragePolicyError, OSError) as exc:
+            raise ToolError(f"path refused by storage policy: {exc}") from exc
 
     # -------------------------------------------------------------- plumbing
 
@@ -407,8 +443,11 @@ class EvilWAFMCPServer:
         except ToolError as exc:
             return _error_response(msg_id, INVALID_PARAMS, str(exc))
         except Exception as exc:  # pragma: no cover - defensive
+            info = _internal_error(exc, f"method {method}")
             return _error_response(
-                msg_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}"
+                msg_id,
+                INTERNAL_ERROR,
+                f"internal error (correlation id {info['correlation_id']})",
             )
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -456,13 +495,7 @@ class EvilWAFMCPServer:
         except ToolError as exc:
             return _tool_result({"error": str(exc)}, is_error=True)
         except Exception as exc:
-            return _tool_result(
-                {
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "traceback": traceback.format_exc(limit=4),
-                },
-                is_error=True,
-            )
+            return _tool_result(_internal_error(exc, f"tool {name}"), is_error=True)
         return _tool_result(payload)
 
     # ------------------------------------------------------------ resources
@@ -571,7 +604,8 @@ class EvilWAFMCPServer:
             with open(pem_path, "r", encoding="utf-8") as handle:
                 return "application/x-pem-file", handle.read()
         except OSError as exc:
-            raise ToolError(f"cannot read CA certificate {pem_path}: {exc}") from exc
+            _internal_error(exc, "resource ca")
+            raise ToolError("cannot read the CA certificate") from exc
 
     def _resource_record(self, raw_index: str, args: Dict[str, Any]) -> Tuple[str, str]:
         try:
@@ -921,8 +955,10 @@ class EvilWAFMCPServer:
                     },
                     "record_spool_path": {
                         "type": "string",
-                        "description": "Optional JSONL path for records evicted "
-                        "once the in-memory cap is reached.",
+                        "description": "Optional JSONL file, relative to the managed "
+                        "storage root (EVILWAF_MCP_STORAGE_DIR), for records "
+                        "evicted once the in-memory cap is reached. Paths "
+                        "outside the root or through symlinks are refused.",
                     },
                 },
                 ["target"],
@@ -1021,7 +1057,9 @@ class EvilWAFMCPServer:
                     "session_id": session_prop,
                     "export_dir": {
                         "type": "string",
-                        "description": "Directory to write the CA material into.",
+                        "description": "Directory, relative to the managed storage root "
+                        "(EVILWAF_MCP_STORAGE_DIR), to write the CA material "
+                        "into. Paths outside the root are refused.",
                     },
                 },
                 [],
@@ -1288,6 +1326,8 @@ class EvilWAFMCPServer:
         intercept_https = _bool_arg(args, "intercept_https", True)
         record_limit = _int_arg(args, "record_limit", 20000, minimum=0)
         spool_path = _str_arg(args, "record_spool_path", required=False)
+        if spool_path:
+            spool_path = self._managed_path(spool_path, directory=False)
 
         with self._lock:
             self._reap_dead_sessions_unlocked()
@@ -1501,6 +1541,8 @@ class EvilWAFMCPServer:
     def _tool_proxy_export_ca(self, args: Dict[str, Any]) -> Dict[str, Any]:
         interceptor = self._active_interceptor(args)
         export_dir = _str_arg(args, "export_dir", required=False)
+        if export_dir:
+            export_dir = self._managed_path(export_dir, directory=True)
         paths = interceptor.export_ca_certificates(export_dir or None)
         return {
             "exported": dict(paths or {}),
@@ -1597,7 +1639,7 @@ class EvilWAFMCPServer:
             except Exception:
                 length = 0
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = _internal_error(exc, "request probe")["error_type"]
         return {
             "status_code": status,
             "response_bytes": length,
@@ -1738,7 +1780,8 @@ class EvilWAFMCPServer:
         try:
             response = requests.get(url, timeout=10, allow_redirects=True)
         except requests.RequestException as exc:
-            raise ToolError(f"request to {url} failed: {exc}") from exc
+            _internal_error(exc, "waf_detect request")
+            raise ToolError(f"request to {url} failed ({type(exc).__name__})") from exc
 
         found = detector.detect_all(
             response_body=response.text,
@@ -1901,7 +1944,7 @@ class EvilWAFMCPServer:
             try:
                 run.report = asyncio.run(run.hunter.hunt())
             except Exception as exc:  # pragma: no cover - defensive
-                run.error = f"{type(exc).__name__}: {exc}"
+                run.error = _internal_error(exc, "origin hunt")["error_type"]
             finally:
                 run.finished_at = time.time()
 
@@ -2064,10 +2107,7 @@ class EvilWAFMCPServer:
                 "stats": dict(tor.get_stats() or {}),
             }
         except Exception as exc:
-            payload["tor"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tor"] = {"available": False, **_internal_error(exc, "tor")}
 
         try:
             from chemistry.tcp_options import TCPOptionsManipulator
@@ -2075,10 +2115,7 @@ class EvilWAFMCPServer:
             tcp = TCPOptionsManipulator()
             payload["tcp"] = {"profile": dict(tcp.get_profile() or {})}
         except Exception as exc:
-            payload["tcp"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tcp"] = {"available": False, **_internal_error(exc, "tcp")}
 
         try:
             from chemistry.tls_rotator import TLSFingerprinter
@@ -2086,10 +2123,7 @@ class EvilWAFMCPServer:
             tls = TLSFingerprinter()
             payload["tls"] = {"profiles": list(getattr(tls, "PROFILES", []) or [])}
         except Exception as exc:
-            payload["tls"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tls"] = {"available": False, **_internal_error(exc, "tls")}
 
         return payload
 
@@ -2229,8 +2263,30 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token",
         default=os.environ.get("EVILWAF_MCP_TOKEN"),
-        help="Bearer token clients must present. Generated and printed to "
-        "stderr when omitted. EVILWAF_MCP_TOKEN is also read.",
+        help="Bearer token clients must present. Prefer EVILWAF_MCP_TOKEN or "
+        "--token-file: command-line values are visible in the process list. "
+        "A configured token is never logged.",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("EVILWAF_MCP_TOKEN_FILE"),
+        help="File holding the bearer token (must be mode 0600). Created with "
+        "a generated token if it does not exist. EVILWAF_MCP_TOKEN_FILE is "
+        "also read. Without --token or a token file the token is generated "
+        "and shown only when stderr is a terminal.",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        help="PEM certificate chain: serve HTTPS (TLS 1.2+). Required for a "
+        "non-loopback bind unless --trusted-tls-termination is given.",
+    )
+    parser.add_argument("--tls-key", help="PEM private key for --tls-cert.")
+    parser.add_argument(
+        "--trusted-tls-termination",
+        action="store_true",
+        help="Acknowledge that a trusted local proxy terminates TLS in front "
+        "of this plain-HTTP port, so a non-loopback bind is allowed without "
+        "--tls-cert.",
     )
     parser.add_argument(
         "--allowed-origin",
@@ -2273,6 +2329,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             token=args.token,
             allowed_origins=tuple(args.allowed_origins),
             allow_remote=args.allow_remote,
+            token_file=args.token_file,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            trusted_tls_termination=args.trusted_tls_termination,
         )
     return serve(server=EvilWAFMCPServer(scope))
 
