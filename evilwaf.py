@@ -95,7 +95,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
         elapsed      = time.time() - start_ts
         tag          = "NEW" if is_new else "UPD"
         verified_str = ""
-        if result.verified:
+        if result.has_evidence:
             verified_str = f" evidence={result.verification.value}"
         cross_str = f" sources={result.cross_source_count}" if result.cross_source_count > 1 else ""
         print(
@@ -144,7 +144,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
             await asyncio.gather(*[run_scanner(s) for s in self._scanners])
 
             candidates = self._report.origin_candidates
-            unverified = [c for c in candidates if not c.verified]
+            unverified = [c for c in candidates if not c.has_evidence]
 
             if self._verify and unverified:
                 print(f"\n  [verify] Running final verification on {len(unverified)} unverified IP(s)...")
@@ -161,11 +161,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
                     ok, cert_ok, http_ok        = vr
                     unverified[i].record_verification(cert_ok, http_ok)
                     if ok:
-                        bonus = 0.0
-                        if cert_ok:
-                            bonus += 0.15
-                        if http_ok:
-                            bonus += 0.05
+                        bonus = 0.15 if cert_ok else 0.0
                         unverified[i].confidence = min(unverified[i].confidence + bonus, 1.0)
                         print_ip_found(unverified[i], False)
 
@@ -209,7 +205,7 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
             print("  Candidates (ranked by evidence, then confidence):")
             for r in report.sorted_candidates[:10]:
                 verified_tag = ""
-                if r.verified:
+                if r.has_evidence:
                     verified_tag = f" [{r.verification.value.upper()}]"
                 org_str     = f" org={r.org}"         if r.org     else ""
                 country_str = f" country={r.country}" if r.country else ""
