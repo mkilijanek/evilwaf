@@ -20,11 +20,22 @@ class ResponseAdvisor:
     ROTATE_ON = (429, 503, 509)
     RETRY_TECH = (403, 406, 418)
     PASS = (200, 201, 204, 301, 302, 304, 404)
+    # RFC 9110 section 9.2.2: repeating these has the same effect as sending
+    # them once. Anything else (POST, PATCH, CONNECT, unknown methods) may
+    # change state again when retried.
+    IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
-    def __init__(self, magic: "Magic", max_retries: int = 3, retry_delay: float = 1.5):
+    def __init__(
+        self,
+        magic: "Magic",
+        max_retries: int = 3,
+        retry_delay: float = 1.5,
+        retry_non_idempotent: bool = False,
+    ):
         self._magic = magic
         self._max = max_retries
         self._delay = retry_delay
+        self._retry_non_idempotent = retry_non_idempotent
         self._counts: Dict[str, int] = {}
         self._lock = threading.Lock()
 
@@ -38,6 +49,12 @@ class ResponseAdvisor:
         if code in self.PASS:
             self._reset(request.host)
             return AdvisorDecision(action="forward", reason=f"{code} pass")
+        if (code in self.RETRY_TECH or code in self.ROTATE_ON) and not self._may_retry(
+            request
+        ):
+            return AdvisorDecision(
+                action="forward", reason=f"{code} not retried: non-idempotent request"
+            )
         if code in self.RETRY_TECH:
             return self._retry(request, record, reason=f"{code} waf block")
         if code in self.ROTATE_ON:
@@ -71,6 +88,19 @@ class ResponseAdvisor:
             reason="rate limited",
             forward_response=False,
         )
+
+    def _may_retry(self, request: InterceptedRequest) -> bool:
+        """Whether resending `request` cannot repeat a state change.
+
+        Idempotent methods may be retried. A request carrying an
+        Idempotency-Key header declares itself safe to repeat. Anything else
+        is retried only when the operator opted in with retry_non_idempotent.
+        """
+        if self._retry_non_idempotent:
+            return True
+        if str(request.method).upper() in self.IDEMPOTENT_METHODS:
+            return True
+        return any(str(name).lower() == "idempotency-key" for name in request.headers)
 
     def _has_left(self, host: str) -> bool:
         with self._lock:
