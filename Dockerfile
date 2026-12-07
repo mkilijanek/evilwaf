@@ -46,16 +46,26 @@ RUN pip install --upgrade pip && \
 # Copy project files
 COPY . .
 
-# Create directory for CA certificates
-RUN mkdir -p /tmp/evilwaf_ca
+# Unprivileged runtime user. The proxy listens on 8080 and needs no capability.
+# It joins the tor group so it can read Tor's control cookie.
+RUN useradd --system --create-home --uid 10001 --shell /usr/sbin/nologin evilwaf && \
+    usermod -aG debian-tor evilwaf && \
+    mkdir -p /tmp/evilwaf_ca /app/output && \
+    chown -R evilwaf:evilwaf /app /tmp/evilwaf_ca
 
-# Tor configuration
-RUN echo "ControlPort 9051" >> /etc/tor/torrc && \
-    echo "CookieAuthentication 0" >> /etc/tor/torrc
+# Tor control access: loopback listener only, authenticated with the control
+# cookie (group-readable for the debian-tor group), never anonymous.
+RUN printf '%s\n' \
+      'ControlPort 127.0.0.1:9051' \
+      'CookieAuthentication 1' \
+      'CookieAuthFileGroupReadable 1' \
+    >> /etc/tor/torrc
 
 # Expose proxy port
 EXPOSE 8080
 COPY docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
+
+USER evilwaf
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
