@@ -13,6 +13,7 @@ from core.models import (
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
+    header_pairs,
 )
 
 
@@ -188,7 +189,9 @@ class Forwarder:
                 response.status_text = "Bad Gateway"
             handler.send_response(response.status_code, response.status_text)
             skip = {"transfer-encoding", "connection", "keep-alive"}
-            for k, v in response.headers.items():
+            if response.body:
+                skip.add("content-length")
+            for k, v in header_pairs(response.raw_headers, response.headers):
                 if k.lower() not in skip:
                     handler.send_header(k, v)
             handler.send_header("Connection", "close")
