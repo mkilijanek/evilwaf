@@ -1,7 +1,9 @@
 import asyncio
+import atexit
 import io
 import json
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -18,6 +20,7 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
+from core.managed_storage import ManagedStorage  # noqa: E402
 from core.mcp_scope import SCOPE_ENV_VAR, TargetScope  # noqa: E402
 from core.models import (  # noqa: E402
     InterceptedRequest,
@@ -99,8 +102,12 @@ def make_server(scope_entries=(IN_SCOPE, "10.0.0.0/8")):
         created.append(inst)
         return inst
 
+    storage_root = tempfile.mkdtemp(prefix="evilwaf-mcp-test-")
+    atexit.register(shutil.rmtree, storage_root, True)
     server = ms.EvilWAFMCPServer(
-        scope=TargetScope(list(scope_entries)), interceptor_factory=factory
+        scope=TargetScope(list(scope_entries)),
+        interceptor_factory=factory,
+        storage=ManagedStorage(storage_root),
     )
     return server, created
 
@@ -348,6 +355,21 @@ class ScopeToolTest(unittest.TestCase):
 
 
 class ProxyToolTest(unittest.TestCase):
+    def test_spool_and_export_paths_outside_storage_root_refused(self):
+        server, created = make_server()
+        target = f"http://{IN_SCOPE}:8080/app"
+        for bad in ("/etc/evil.jsonl", "../escape.jsonl"):
+            is_error, payload = call_tool(
+                server, "proxy_start", {"target": target, "record_spool_path": bad}
+            )
+            self.assertTrue(is_error, bad)
+            self.assertIn("storage policy", json.dumps(payload))
+        self.assertEqual(created, [])
+        call_tool(server, "proxy_start", {"target": target, "listen_port": 0})
+        is_error, payload = call_tool(server, "proxy_export_ca", {"export_dir": "/tmp/x"})
+        self.assertTrue(is_error)
+        self.assertIn("storage policy", json.dumps(payload))
+
     def test_start_status_and_duplicate_guard(self):
         server, created = make_server()
         is_error, payload = call_tool(
@@ -359,7 +381,7 @@ class ProxyToolTest(unittest.TestCase):
                 "intercept_https": False,
                 "override_ip": "10.1.2.3",
                 "record_limit": 5000,
-                "record_spool_path": "/tmp/spool.jsonl",
+                "record_spool_path": "spool.jsonl",
             },
         )
         self.assertFalse(is_error)
@@ -368,7 +390,10 @@ class ProxyToolTest(unittest.TestCase):
         self.assertEqual(payload["override_ip"], "10.1.2.3")
         self.assertIn("--proxy", payload["hint"])
         self.assertEqual(created[0].kwargs["record_limit"], 5000)
-        self.assertEqual(created[0].kwargs["record_spool_path"], "/tmp/spool.jsonl")
+        self.assertEqual(
+            created[0].kwargs["record_spool_path"],
+            os.path.join(server._storage.root(), "spool.jsonl"),
+        )
         self.assertEqual(created[0].kwargs["target_host"], IN_SCOPE)
 
         _, status = call_tool(server, "proxy_status")
@@ -478,8 +503,11 @@ class ProxyToolTest(unittest.TestCase):
         self.assertEqual(cleared["cleared"], 1)
         self.assertTrue(created[0].cleared)
 
-        _, exported = call_tool(server, "proxy_export_ca", {"export_dir": "/tmp/ca"})
-        self.assertEqual(exported["exported"]["ca_cert"], "/tmp/ca/evilwaf-ca.crt")
+        _, exported = call_tool(server, "proxy_export_ca", {"export_dir": "ca"})
+        self.assertEqual(
+            exported["exported"]["ca_cert"],
+            os.path.join(server._storage.root(), "ca", "evilwaf-ca.crt"),
+        )
         self.assertIn("Trust the CA", exported["hint"])
         _, exported = call_tool(server, "proxy_export_ca")
         self.assertIn("/tmp/evilwaf-ca.crt", exported["exported"]["ca_cert"])
