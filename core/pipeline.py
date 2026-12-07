@@ -23,9 +23,7 @@ class ResponseAdvisor:
     # RFC 9110 section 9.2.2: repeating these has the same effect as sending
     # them once. Anything else (POST, PATCH, CONNECT, unknown methods) may
     # change state again when retried.
-    IDEMPOTENT_METHODS = frozenset(
-        {"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"}
-    )
+    IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE", "PUT", "DELETE"})
 
     def __init__(
         self,
@@ -102,9 +100,7 @@ class ResponseAdvisor:
             return True
         if str(request.method).upper() in self.IDEMPOTENT_METHODS:
             return True
-        return any(
-            str(name).lower() == "idempotency-key" for name in request.headers
-        )
+        return any(str(name).lower() == "idempotency-key" for name in request.headers)
 
     def _has_left(self, host: str) -> bool:
         with self._lock:
