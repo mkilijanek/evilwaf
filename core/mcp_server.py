@@ -21,13 +21,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import threading
 import time
-import traceback
 import urllib.parse
 import urllib.request
+import uuid
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
@@ -35,6 +36,30 @@ from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+_LOG = logging.getLogger("evilwaf.mcp")
+
+
+def _internal_error(exc: BaseException, where: str = "") -> Dict[str, Any]:
+    """Sanitized description of an unexpected failure, safe to return to a client.
+
+    The full exception and traceback stay in the server log under the
+    correlation id; the caller gets only the id and the exception type, never
+    the message (which can carry local paths, URLs or credentials).
+    """
+    correlation_id = uuid.uuid4().hex[:12]
+    _LOG.error(
+        "internal error %s%s",
+        correlation_id,
+        f" in {where}" if where else "",
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return {
+        "error": "internal error",
+        "error_type": type(exc).__name__,
+        "correlation_id": correlation_id,
+    }
+
+
 SERVER_NAME = "evilwaf"
 SERVER_VERSION = "0.1.0"
 
@@ -407,8 +432,11 @@ class EvilWAFMCPServer:
         except ToolError as exc:
             return _error_response(msg_id, INVALID_PARAMS, str(exc))
         except Exception as exc:  # pragma: no cover - defensive
+            info = _internal_error(exc, f"method {method}")
             return _error_response(
-                msg_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}"
+                msg_id,
+                INTERNAL_ERROR,
+                f"internal error (correlation id {info['correlation_id']})",
             )
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
@@ -456,13 +484,7 @@ class EvilWAFMCPServer:
         except ToolError as exc:
             return _tool_result({"error": str(exc)}, is_error=True)
         except Exception as exc:
-            return _tool_result(
-                {
-                    "error": f"{type(exc).__name__}: {exc}",
-                    "traceback": traceback.format_exc(limit=4),
-                },
-                is_error=True,
-            )
+            return _tool_result(_internal_error(exc, f"tool {name}"), is_error=True)
         return _tool_result(payload)
 
     # ------------------------------------------------------------ resources
@@ -571,7 +593,8 @@ class EvilWAFMCPServer:
             with open(pem_path, "r", encoding="utf-8") as handle:
                 return "application/x-pem-file", handle.read()
         except OSError as exc:
-            raise ToolError(f"cannot read CA certificate {pem_path}: {exc}") from exc
+            _internal_error(exc, "resource ca")
+            raise ToolError("cannot read the CA certificate") from exc
 
     def _resource_record(self, raw_index: str, args: Dict[str, Any]) -> Tuple[str, str]:
         try:
@@ -1597,7 +1620,7 @@ class EvilWAFMCPServer:
             except Exception:
                 length = 0
         except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
+            error = _internal_error(exc, "request probe")["error_type"]
         return {
             "status_code": status,
             "response_bytes": length,
@@ -1738,7 +1761,10 @@ class EvilWAFMCPServer:
         try:
             response = requests.get(url, timeout=10, allow_redirects=True)
         except requests.RequestException as exc:
-            raise ToolError(f"request to {url} failed: {exc}") from exc
+            _internal_error(exc, "waf_detect request")
+            raise ToolError(
+                f"request to {url} failed ({type(exc).__name__})"
+            ) from exc
 
         found = detector.detect_all(
             response_body=response.text,
@@ -1901,7 +1927,7 @@ class EvilWAFMCPServer:
             try:
                 run.report = asyncio.run(run.hunter.hunt())
             except Exception as exc:  # pragma: no cover - defensive
-                run.error = f"{type(exc).__name__}: {exc}"
+                run.error = _internal_error(exc, "origin hunt")["error_type"]
             finally:
                 run.finished_at = time.time()
 
@@ -2064,10 +2090,7 @@ class EvilWAFMCPServer:
                 "stats": dict(tor.get_stats() or {}),
             }
         except Exception as exc:
-            payload["tor"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tor"] = {"available": False, **_internal_error(exc, "tor")}
 
         try:
             from chemistry.tcp_options import TCPOptionsManipulator
@@ -2075,10 +2098,7 @@ class EvilWAFMCPServer:
             tcp = TCPOptionsManipulator()
             payload["tcp"] = {"profile": dict(tcp.get_profile() or {})}
         except Exception as exc:
-            payload["tcp"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tcp"] = {"available": False, **_internal_error(exc, "tcp")}
 
         try:
             from chemistry.tls_rotator import TLSFingerprinter
@@ -2086,10 +2106,7 @@ class EvilWAFMCPServer:
             tls = TLSFingerprinter()
             payload["tls"] = {"profiles": list(getattr(tls, "PROFILES", []) or [])}
         except Exception as exc:
-            payload["tls"] = {
-                "available": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            }
+            payload["tls"] = {"available": False, **_internal_error(exc, "tls")}
 
         return payload
 
