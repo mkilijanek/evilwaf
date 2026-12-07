@@ -16,8 +16,11 @@ and is not reachable from the wire.
 from __future__ import annotations
 
 import json
+import os
 import queue
 import secrets
+import ssl
+import stat
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -263,6 +266,52 @@ class MCPHTTPServer(ThreadingHTTPServer):
         self.allowed_origins = allowed_origins
 
 
+def load_or_create_token_file(path: str) -> Tuple[str, bool]:
+    """Read the bearer token from ``path`` or create it (0600) with a new one.
+
+    A token file is the protected channel for a generated credential: it is
+    never echoed to logs. An existing file must be a regular, non-symlink file
+    that group/other cannot read. Returns ``(token, created)``.
+    """
+    flags = os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0
+    try:
+        fd = os.open(path, os.O_RDONLY | flags)
+    except FileNotFoundError:
+        token = generate_token()
+        wfd = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | flags, 0o600
+        )
+        with os.fdopen(wfd, "w", encoding="utf-8") as fh:
+            fh.write(token + "\n")
+        return token, True
+    except OSError as exc:
+        raise ValueError(f"cannot open token file {path!r}: {exc.strerror}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"token file {path!r} is not a regular file")
+        if st.st_mode & 0o077:
+            raise ValueError(
+                f"token file {path!r} is readable by group/other; "
+                "run chmod 600 on it"
+            )
+    except ValueError:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        token = fh.read().strip()
+    if not token:
+        raise ValueError(f"token file {path!r} is empty")
+    return token, False
+
+
+def _server_tls_context(cert: str, key: str) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
 def build_http_server(
     host: str,
     port: int,
@@ -270,18 +319,37 @@ def build_http_server(
     token: Optional[str] = None,
     allowed_origins: Tuple[str, ...] = (),
     allow_remote: bool = False,
+    tls_cert: Optional[str] = None,
+    tls_key: Optional[str] = None,
+    trusted_tls_termination: bool = False,
 ) -> Tuple[MCPHTTPServer, str]:
     """Create the listener. Raises ValueError for a refused bind."""
-    if not is_loopback(host) and not allow_remote:
-        raise ValueError(
-            f"refusing to bind {host!r}: an HTTP-reachable EvilWAF is an "
-            "HTTP-reachable scanner. Pass --allow-remote to override, and "
-            "only behind your own authentication."
-        )
+    if bool(tls_cert) != bool(tls_key):
+        raise ValueError("--tls-cert and --tls-key must be given together")
+    if not is_loopback(host):
+        if not allow_remote:
+            raise ValueError(
+                f"refusing to bind {host!r}: an HTTP-reachable EvilWAF is an "
+                "HTTP-reachable scanner. Pass --allow-remote to override, and "
+                "only behind your own authentication."
+            )
+        if not tls_cert and not trusted_tls_termination:
+            raise ValueError(
+                f"refusing to bind {host!r} without transport encryption: the "
+                "bearer token would cross the network in clear text. Give "
+                "--tls-cert/--tls-key, or --trusted-tls-termination if a "
+                "trusted local proxy terminates TLS in front of this port."
+            )
     hub = NotificationHub()
     mcp = EvilWAFMCPServer(scope, notification_sink=hub.publish)
     resolved = token or generate_token()
-    return MCPHTTPServer((host, port), mcp, resolved, hub, allowed_origins), resolved
+    server = MCPHTTPServer((host, port), mcp, resolved, hub, allowed_origins)
+    if tls_cert and tls_key:
+        # Handshake lazily so a stalled client cannot block the accept loop.
+        server.socket = _server_tls_context(tls_cert, tls_key).wrap_socket(
+            server.socket, server_side=True, do_handshake_on_connect=False
+        )
+    return server, resolved
 
 
 def serve_http(
@@ -292,12 +360,33 @@ def serve_http(
     allowed_origins: Tuple[str, ...] = (),
     allow_remote: bool = False,
     stderr: Any = None,
+    token_file: Optional[str] = None,
+    tls_cert: Optional[str] = None,
+    tls_key: Optional[str] = None,
+    trusted_tls_termination: bool = False,
 ) -> int:
     """Run the HTTP transport until interrupted."""
     err = stderr if stderr is not None else sys.stderr
+    token_note = ""
     try:
+        if token is None and token_file:
+            token, created = load_or_create_token_file(token_file)
+            token_note = (
+                f"evilwaf-mcp: bearer token {'written to' if created else 'read from'} "
+                f"{token_file}\n"
+            )
+        generated = token is None
+        # A generated credential is shown only to an interactive operator;
+        # never into logs that a service manager or container captures.
+        if generated and not getattr(err, "isatty", lambda: False)():
+            raise ValueError(
+                "no bearer token configured and stderr is not a terminal; "
+                "set EVILWAF_MCP_TOKEN or pass --token-file so the credential "
+                "is not written to logs"
+            )
         server, resolved = build_http_server(
-            host, port, scope, token, allowed_origins, allow_remote
+            host, port, scope, token, allowed_origins, allow_remote,
+            tls_cert, tls_key, trusted_tls_termination,
         )
     except ValueError as exc:
         err.write(f"evilwaf-mcp: {exc}\n")
@@ -305,12 +394,16 @@ def serve_http(
 
     bound_host = str(server.server_address[0])
     bound_port = server.server_address[1]
-    # The token goes to stderr, never stdout: stdout is a protocol stream for
-    # the stdio transport and must stay machine-readable.
+    scheme = "https" if tls_cert else "http"
+    # Diagnostics go to stderr, never stdout: stdout is a protocol stream for
+    # the stdio transport and must stay machine-readable. A configured token is
+    # never printed.
     err.write(
-        f"evilwaf-mcp: listening on http://{bound_host}:{bound_port}{MCP_PATH}\n"
-        f"evilwaf-mcp: bearer token: {resolved}\n"
+        f"evilwaf-mcp: listening on {scheme}://{bound_host}:{bound_port}{MCP_PATH}\n"
+        + token_note
     )
+    if generated:
+        err.write(f"evilwaf-mcp: bearer token: {resolved}\n")
     if not is_loopback(bound_host):
         err.write(
             "evilwaf-mcp: WARNING: bound a non-loopback address; anything that "

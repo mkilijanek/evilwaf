@@ -2229,8 +2229,30 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token",
         default=os.environ.get("EVILWAF_MCP_TOKEN"),
-        help="Bearer token clients must present. Generated and printed to "
-        "stderr when omitted. EVILWAF_MCP_TOKEN is also read.",
+        help="Bearer token clients must present. Prefer EVILWAF_MCP_TOKEN or "
+        "--token-file: command-line values are visible in the process list. "
+        "A configured token is never logged.",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=os.environ.get("EVILWAF_MCP_TOKEN_FILE"),
+        help="File holding the bearer token (must be mode 0600). Created with "
+        "a generated token if it does not exist. EVILWAF_MCP_TOKEN_FILE is "
+        "also read. Without --token or a token file the token is generated "
+        "and shown only when stderr is a terminal.",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        help="PEM certificate chain: serve HTTPS (TLS 1.2+). Required for a "
+        "non-loopback bind unless --trusted-tls-termination is given.",
+    )
+    parser.add_argument("--tls-key", help="PEM private key for --tls-cert.")
+    parser.add_argument(
+        "--trusted-tls-termination",
+        action="store_true",
+        help="Acknowledge that a trusted local proxy terminates TLS in front "
+        "of this plain-HTTP port, so a non-loopback bind is allowed without "
+        "--tls-cert.",
     )
     parser.add_argument(
         "--allowed-origin",
@@ -2273,6 +2295,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             token=args.token,
             allowed_origins=tuple(args.allowed_origins),
             allow_remote=args.allow_remote,
+            token_file=args.token_file,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            trusted_tls_termination=args.trusted_tls_termination,
         )
     return serve(server=EvilWAFMCPServer(scope))
 
