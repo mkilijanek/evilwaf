@@ -278,17 +278,27 @@ class ProtocolTest(unittest.TestCase):
         )
         self.assertEqual(resp["error"]["code"], ms.INVALID_PARAMS)
 
-    def test_unexpected_tool_exception_is_reported_with_traceback(self):
+    def test_unexpected_tool_exception_is_sanitized_and_logged(self):
         server, _ = make_server()
         schema, _impl = server._tools["proxy_status"]
+        secret = "/home/op/.evilwaf/token=hunter2"
         server._tools["proxy_status"] = (
             schema,
-            lambda args: (_ for _ in ()).throw(RuntimeError("boom")),
+            lambda args: (_ for _ in ()).throw(RuntimeError(secret)),
         )
-        is_error, payload = call_tool(server, "proxy_status")
+        with self.assertLogs("evilwaf.mcp", level="ERROR") as logs:
+            is_error, payload = call_tool(server, "proxy_status")
         self.assertTrue(is_error)
-        self.assertIn("RuntimeError: boom", payload["error"])
-        self.assertIn("traceback", payload)
+        self.assertEqual(payload["error"], "internal error")
+        self.assertEqual(payload["error_type"], "RuntimeError")
+        self.assertRegex(payload["correlation_id"], r"^[0-9a-f]{12}$")
+        self.assertNotIn("traceback", payload)
+        self.assertNotIn(secret, json.dumps(payload))
+        # The restricted diagnostics are retained, keyed by the same id.
+        log_text = "\n".join(logs.output)
+        self.assertIn(payload["correlation_id"], log_text)
+        self.assertIn(secret, log_text)
+        self.assertIn("Traceback", log_text)
 
 
 class ScopeToolTest(unittest.TestCase):
@@ -387,7 +397,8 @@ class ProxyToolTest(unittest.TestCase):
         server._interceptor_factory = failing_factory
         is_error, payload = call_tool(server, "proxy_start", {"target": IN_SCOPE})
         self.assertTrue(is_error)
-        self.assertIn("port busy", payload["error"])
+        self.assertEqual(payload["error"], "internal error")
+        self.assertNotIn("port busy", json.dumps(payload))
         _, status = call_tool(server, "proxy_status")
         self.assertFalse(status["running"])
 
@@ -563,7 +574,8 @@ class WAFToolTest(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"requests": module}):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertTrue(is_error)
-        self.assertIn("connection refused", payload["error"])
+        self.assertIn("failed", payload["error"])
+        self.assertNotIn("connection refused", payload["error"])
 
     def test_detect_requires_target(self):
         server, _ = make_server()
@@ -722,7 +734,9 @@ class RotationToolTest(unittest.TestCase):
             _, payload = call_tool(server, "rotation_status")
         for layer, msg in (("tor", "no tor"), ("tcp", "no scapy"), ("tls", "no tls")):
             self.assertFalse(payload[layer]["available"])
-            self.assertIn(msg, payload[layer]["error"])
+            self.assertEqual(payload[layer]["error"], "internal error")
+            self.assertIn("correlation_id", payload[layer])
+            self.assertNotIn(msg, json.dumps(payload[layer]))
 
     def test_rotate_requires_known_layer(self):
         server, _ = make_server()
@@ -1027,7 +1041,8 @@ class ResourceReadTest(unittest.TestCase):
             "ca_cert": "/nonexistent/ca.pem"
         }
         err, _ = read_resource(server, ms.EvilWAFMCPServer.CA_URI)
-        self.assertIn("cannot read CA certificate", err["message"])
+        self.assertIn("cannot read the CA certificate", err["message"])
+        self.assertNotIn("/nonexistent", err["message"])
 
     def test_ca_resource_when_no_path_is_exported(self):
         server, created = make_server()
@@ -1658,7 +1673,9 @@ class AsyncHuntTest(unittest.TestCase):
         install_fake_hunter(server, self._report(), error="upstream exploded")
         _, start = call_tool(server, "origin_hunt_start", {"target": IN_SCOPE})
         failed = self._wait(server, start["hunt_id"], state="failed")
-        self.assertIn("upstream exploded", failed["error"])
+        # The exception message stays in the server log; the client sees the type.
+        self.assertNotIn("upstream exploded", failed["error"])
+        self.assertTrue(failed["error"])
 
     def test_unknown_hunt_id_lists_the_known_ones(self):
         server, _ = make_server()
