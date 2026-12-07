@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added record spool payload guardrails (oversized record truncation + oversized line skip on readback).
 
 ### Changed
+- **Behaviour change:** `OriginResult.verified`, `ReconReport.verified_ips` and the MCP `verified` field now require a certificate covering the target (`CERT_MATCH` or stronger). HTTP reachability alone (`CONTENT_MATCH`) is no longer reported as verified and earns no confidence bonus; the old meaning is available as `OriginResult.has_evidence`.
 - Expanded CI type-checking scope to include `core/interceptor.py` and `chemistry/*` modules (with practical import handling).
 - Removed CodeQL-wide query exclusion for `py/insecure-protocol`; scanning now relies on code-level mitigations and review.
 - Updated release pipeline with pinned actions and hardened reproducibility practices.

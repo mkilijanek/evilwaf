@@ -381,6 +381,18 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
         report_b = o.ReconReport("example.com")
         out_b = await corr2.feed([o.OriginResult("1.1.1.1", "src", 0.4)], report_b)
         self.assertTrue(out_b and out_b[0].http_verified)
+        # HTTP reachability alone neither verifies nor raises confidence,
+        # including the cross-source bonus.
+        self.assertFalse(out_b[0].verified)
+        self.assertAlmostEqual(out_b[0].confidence, 0.4)
+        verifier3 = mock.Mock()
+        verifier3.verify.return_value = (True, True, False)
+        corr3 = o.CrossSourceCorrelator(verifier3, min_sources=1)
+        out_c = await corr3.feed(
+            [o.OriginResult("2.2.2.2", "src", 0.4)], o.ReconReport("example.com")
+        )
+        self.assertTrue(out_c[0].verified)
+        self.assertGreater(out_c[0].confidence, 0.4 + 0.15 - 1e-9)
 
         h = o.OriginServerIPHunter("example.com", verify=True, enrich=True)
         h._scanners = [mock.Mock(scan=mock.AsyncMock(side_effect=Exception("x")))]
@@ -396,7 +408,21 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
             h2._verifier, "verify", return_value=(True, False, True)
         ):
             report3 = await h2.hunt()
-            self.assertAlmostEqual(report3.origin_candidates[0].confidence, 1.0)
+            # HTTP reachability alone earns no confidence bonus and is not
+            # listed as verified.
+            self.assertAlmostEqual(
+                report3.origin_candidates[0].confidence,
+                o.ConfidenceLevel.CRITICAL.value,
+            )
+            self.assertEqual(report3.verified_ips, [])
+        h2b = o.OriginServerIPHunter(
+            "example.com", verify=True, enrich=False, manual_ip="8.8.8.8"
+        )
+        with mock.patch.object(
+            h2b._verifier, "verify", return_value=(True, True, False)
+        ):
+            report3b = await h2b.hunt()
+            self.assertEqual(report3b.verified_ips, ["8.8.8.8"])
         h3 = o.OriginServerIPHunter(
             "example.com", verify=True, enrich=False, manual_ip=None
         )
@@ -824,13 +850,32 @@ class VerificationGradeTest(unittest.TestCase):
         r = o.OriginResult("1.2.3.4", "s", 0.5)
         self.assertFalse(r.verified)
         r.record_verification(cert_ok=False, http_ok=True)
-        self.assertTrue(r.verified)
+        self.assertFalse(r.verified)
+        self.assertTrue(r.has_evidence)
         self.assertIs(r.verification, o.VerificationGrade.CONTENT_MATCH)
         self.assertFalse(r.cert_verified)
         self.assertTrue(r.http_verified)
         # The old code assigned verified/cert_verified/http_verified as three
         # separate statements, so they could disagree. Now there is one source.
-        self.assertIs(r.verified, r.verification.is_verified)
+        self.assertIs(
+            r.verified,
+            r.verification.rank >= o.VerificationGrade.CERT_MATCH.rank,
+        )
+        self.assertIs(r.has_evidence, r.verification.is_verified)
+
+    def test_verified_requires_a_covering_certificate(self):
+        expected = {
+            (False, False): (False, False),
+            (False, True): (False, True),
+            (True, False): (True, True),
+            (True, True): (True, True),
+        }
+        for (cert_ok, http_ok), (verified, evidence) in expected.items():
+            with self.subTest(cert_ok=cert_ok, http_ok=http_ok):
+                r = o.OriginResult("1.2.3.4", "s", 0.5)
+                r.record_verification(cert_ok, http_ok)
+                self.assertEqual(r.verified, verified)
+                self.assertEqual(r.has_evidence, evidence)
 
     def test_record_verification_returns_the_grade(self):
         r = o.OriginResult("1.2.3.4", "s", 0.5)
@@ -850,7 +895,8 @@ class CdnFrontedCandidateTest(unittest.TestCase):
         cdn.record_verification(cert_ok=False, http_ok=True)
         self.assertIs(cdn.verification, o.VerificationGrade.CONTENT_MATCH)
         self.assertIsNot(cdn.verification, o.VerificationGrade.CONFIRMED)
-        self.assertTrue(cdn.verified)
+        self.assertFalse(cdn.verified)
+        self.assertTrue(cdn.has_evidence)
 
     def test_best_candidate_prefers_stronger_evidence_over_confidence(self):
         # The old pool filter treated every verified candidate alike, so a

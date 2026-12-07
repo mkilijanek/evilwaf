@@ -218,11 +218,17 @@ class OriginResult:
 
     @property
     def verified(self) -> bool:
-        """Any positive evidence. Derived, so it cannot drift from the grade.
+        """True only when the IP presented a certificate covering the target.
 
-        Kept because callers and the JSON report still ask this question; use
-        `verification` when the strength of the evidence matters.
+        HTTP reachability alone (`CONTENT_MATCH`) is not verification: a CDN
+        node, shared host or cache answers for the name too. Derived, so it
+        cannot drift from the grade. See `has_evidence` for the weaker test.
         """
+        return self.verification.rank >= VerificationGrade.CERT_MATCH.rank
+
+    @property
+    def has_evidence(self) -> bool:
+        """Any positive evidence, including HTTP reachability alone."""
         return self.verification.is_verified
 
     def record_verification(self, cert_ok: bool, http_ok: bool) -> VerificationGrade:
@@ -1359,7 +1365,7 @@ class CrossSourceCorrelator:
             for ip, count in self._seen.items():
                 if count >= self._min_sources:
                     candidate = next(
-                        (c for c in report.origin_candidates if c.ip == ip and not c.verified),
+                        (c for c in report.origin_candidates if c.ip == ip and not c.has_evidence),
                         None,
                     )
                     if candidate:
@@ -1380,12 +1386,10 @@ class CrossSourceCorrelator:
                     ok, cert_ok, http_ok = vr
                     c = newly_verified[i]
                     c.record_verification(cert_ok, http_ok)
-                    if ok:
-                        bonus = 0.0
-                        if cert_ok:
-                            bonus += 0.15
-                        if http_ok:
-                            bonus += 0.05
+                    if cert_ok:
+                        # Only a certificate match is evidence; HTTP
+                        # reachability alone earns no confidence.
+                        bonus = 0.15
                         cross_bonus     = min(self._seen[c.ip] * 0.05, 0.20)
                         c.confidence    = min(c.confidence + bonus + cross_bonus, 1.0)
                     report._update_best()
@@ -1478,7 +1482,7 @@ class OriginServerIPHunter:
                     None, self._verifier.verify, self._manual_ip
                 )
                 result.record_verification(cert_ok, http_ok)
-                if ok:
+                if cert_ok:
                     result.confidence = min(result.confidence + 0.05, 1.0)
             if self._enrich:
                 await loop.run_in_executor(None, self._enricher.enrich, result)
@@ -1529,7 +1533,7 @@ class OriginServerIPHunter:
         candidates = self._report.origin_candidates
 
         if self._verify and candidates:
-            unverified = [c for c in candidates if not c.verified]
+            unverified = [c for c in candidates if not c.has_evidence]
             if unverified:
                 with ThreadPoolExecutor(max_workers=20) as ex:
                     verify_results = await asyncio.gather(
@@ -1543,11 +1547,9 @@ class OriginServerIPHunter:
                     ok, cert_ok, http_ok = vr
                     unverified[i].record_verification(cert_ok, http_ok)
                     if ok:
-                        bonus = 0.0
-                        if cert_ok:
-                            bonus += 0.15
-                        if http_ok:
-                            bonus += 0.05
+                        # Only a certificate match is evidence; HTTP
+                        # reachability alone earns no confidence.
+                        bonus = 0.15 if cert_ok else 0.0
                         unverified[i].confidence = min(
                             unverified[i].confidence + bonus, 1.0
                         )
