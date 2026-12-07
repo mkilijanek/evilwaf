@@ -1,91 +1,70 @@
+# The image ENTRYPOINT already runs `python3 /app/evilwaf.py "$@"`, so every
+# `command` below is only the evilwaf.py arguments.
+#
+# Set the authorized target before starting a proxy service:
+#   export EVILWAF_TARGET=https://example.com
+#   docker compose --profile proxy up evilwaf
+# Services are grouped in profiles so a bare `docker compose up` starts nothing
+# and no service starts without an explicit choice.
+
+x-evilwaf-base: &evilwaf-base
+  build: .
+  stdin_open: true
+  tty: true
+  ports:
+    # Published on the host loopback only; the proxy has no client authentication.
+    - "127.0.0.1:8080:8080"
+  volumes:
+    - ./output:/app/output
+    - ./ca_certs:/tmp/evilwaf_ca
+  working_dir: /app
+  environment:
+    - PYTHONUNBUFFERED=1
+    - TERM=xterm-256color
+
 services:
-
-
+  # Interactive TUI proxy.
   evilwaf:
-    build: .
+    <<: *evilwaf-base
     container_name: evilwaf
-    stdin_open: true
-    tty: true
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./output:/app/output
-      - ./ca_certs:/tmp/evilwaf_ca
-    working_dir: /app
-    environment:
-      - PYTHONUNBUFFERED=1
-      - TERM=xterm-256color
-    command: ["python3", "evilwaf.py", "--help"]
-
+    profiles: ["proxy"]
+    command: ["-t", "${EVILWAF_TARGET:-}", "--listen-host", "0.0.0.0"]
 
   evilwaf-tor:
-    build: .
+    <<: *evilwaf-base
     container_name: evilwaf-tor
-    stdin_open: true
-    tty: true
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./output:/app/output
-      - ./ca_certs:/tmp/evilwaf_ca
-    working_dir: /app
-    environment:
-      - PYTHONUNBUFFERED=1
-      - TERM=xterm-256color
-    command: ["python3", "evilwaf.py", "--enable-tor"]
-
+    profiles: ["tor"]
+    command: ["-t", "${EVILWAF_TARGET:-}", "--listen-host", "0.0.0.0", "--enable-tor"]
 
   evilwaf-hunt:
-    build: .
+    <<: *evilwaf-base
     container_name: evilwaf-hunt
-    stdin_open: true
-    tty: true
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./output:/app/output
-      - ./ca_certs:/tmp/evilwaf_ca
-    working_dir: /app
+    profiles: ["hunt"]
     environment:
       - PYTHONUNBUFFERED=1
       - TERM=xterm-256color
-      - SHODAN_API_KEY=${SHODAN_API_KEY}
-      - SECURITYTRAILS_API_KEY=${SECURITYTRAILS_API_KEY}
-      - VIRUSTOTAL_API_KEY=${VIRUSTOTAL_API_KEY}
-      - CENSYS_API_ID=${CENSYS_API_ID}
-      - CENSYS_API_SECRET=${CENSYS_API_SECRET}
-    command: ["python3", "evilwaf.py", "--auto-hunt"]
+      - SHODAN_API_KEY=${SHODAN_API_KEY:-}
+      - SECURITYTRAILS_API_KEY=${SECURITYTRAILS_API_KEY:-}
+      - VIRUSTOTAL_API_KEY=${VIRUSTOTAL_API_KEY:-}
+      - CENSYS_API_ID=${CENSYS_API_ID:-}
+      - CENSYS_API_SECRET=${CENSYS_API_SECRET:-}
+    command: ["-t", "${EVILWAF_TARGET:-}", "--listen-host", "0.0.0.0", "--auto-hunt"]
 
-  # Headless mode — no TUI, stdout only
+  # Headless mode: no TUI, stdout only.
   evilwaf-headless:
-    build: .
+    <<: *evilwaf-base
     container_name: evilwaf-headless
-    stdin_open: true
-    tty: true
-    ports:
-      - "8080:8080"
-    volumes:
-      - ./output:/app/output
-      - ./ca_certs:/tmp/evilwaf_ca
-    working_dir: /app
-    environment:
-      - PYTHONUNBUFFERED=1
-    command: ["python3", "evilwaf.py", "--no-tui"]
+    profiles: ["headless"]
+    command: ["-t", "${EVILWAF_TARGET:-}", "--listen-host", "0.0.0.0", "--no-tui"]
 
-  # Dev mode — live code editing
+  # Dev mode: live code editing; keep the container up and exec into it.
   evilwaf-dev:
-    build: .
+    <<: *evilwaf-base
     container_name: evilwaf-dev
-    stdin_open: true
-    tty: true
-    ports:
-      - "8080:8080"
+    profiles: ["dev"]
     volumes:
       - .:/app
       - ./output:/app/output
       - ./ca_certs:/tmp/evilwaf_ca
-    working_dir: /app
-    environment:
-      - PYTHONUNBUFFERED=1
-      - TERM=xterm-256color
-    command: ["tail", "-f", "/dev/null"]
+    entrypoint: ["tail", "-f", "/dev/null"]
+    command: []
