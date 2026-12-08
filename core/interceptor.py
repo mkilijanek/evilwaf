@@ -343,6 +343,9 @@ class H2Connection:
         self._dirty = False
         self.closed = False
         self.error = ""
+        # True when the last recv_events returned because nothing arrived in
+        # time, as opposed to bytes that did not yet complete a frame.
+        self.timed_out = False
 
     def initiate(self):
         with self._cond:
@@ -377,10 +380,18 @@ class H2Connection:
             self._cond.notify_all()
 
     def recv_events(self, timeout: float = 10.0) -> List:
+        """Events from the next read.
+
+        An empty list does NOT mean the connection ended: a read can end
+        mid-frame (common for large bodies), which yields no events yet.
+        Check ``closed`` and ``timed_out`` to tell the cases apart.
+        """
+        self.timed_out = False
         try:
             self.sock.settimeout(timeout)
             data = self.sock.recv(65535)
         except socket.timeout:
+            self.timed_out = True
             return []
         except (ssl.SSLError, OSError) as exc:
             self._mark_closed(type(exc).__name__)
@@ -952,8 +963,15 @@ class H2SessionHandler:
             def read():
                 while True:
                     evs = conn.recv_events(timeout=30)
-                    q.put(evs or None)
-                    if not evs:
+                    if evs:
+                        q.put(evs)
+                        continue
+                    # No events: the end only if the peer closed or went
+                    # silent. A read that stopped mid-frame must not end the
+                    # stream. Objects without these flags (test doubles)
+                    # keep the old meaning: empty is the end.
+                    if getattr(conn, "closed", True) or getattr(conn, "timed_out", True):
+                        q.put(None)
                         return
 
             threading.Thread(target=read, daemon=True).start()

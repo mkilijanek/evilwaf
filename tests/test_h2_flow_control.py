@@ -251,6 +251,20 @@ class SendDataWindowTest(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 0.5)
         self.assertTrue(conn._dirty)
 
+    def test_a_partial_frame_is_not_a_closed_connection(self):
+        # A read that stops mid-frame yields no events. That is routine for
+        # large bodies and must not be mistaken for the connection ending.
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=True, hostname="x")
+        a.sendall(b"PRI * HTTP")  # first bytes of the 24-byte client preface
+        self.assertEqual(conn.recv_events(timeout=2), [])
+        self.assertFalse(conn.closed)
+        self.assertFalse(conn.timed_out)
+        self.assertEqual(conn.recv_events(timeout=0.05), [])
+        self.assertTrue(conn.timed_out)
+
     def test_flush_drains_everything_queued(self):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
@@ -300,8 +314,10 @@ class RelayTest(unittest.TestCase):
         try:
             scenario(client, server)
         finally:
-            for s in (c_app, s_app):
-                s.close()
+            # shutdown() wakes a recv() blocked in another thread; close() alone
+            # would leave the proxy side waiting for an EOF that never comes.
+            client.close()
+            server.close()
             t.join(30)
         self.assertFalse(t.is_alive(), "relay did not stop after both ends closed")
         return client, server, sunk
@@ -351,6 +367,34 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(sunk), len(sids))
         self.assertTrue(all(r.response.transport_error == "" for r in sunk))
 
+    def test_frames_split_across_reads_do_not_end_the_relay(self):
+        # Dribble the client's bytes in tiny pieces so most reads end
+        # mid-frame and yield no events. The relay must keep reading.
+        up = blob(60_000, seed=3)
+
+        class Dribble:
+            def __init__(self, sock):
+                self._s = sock
+
+            def sendall(self, data):
+                for k in range(0, len(data), 37):
+                    self._s.sendall(data[k : k + 37])
+                    time.sleep(0.0005)
+
+            def __getattr__(self, name):
+                return getattr(self._s, name)
+
+        def scenario(client, server):
+            client.c.sock = Dribble(client.c.sock)
+            client.c.send_headers(1, REQ)
+            client.c.send_data(1, up, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.ended, 40))
+
+        client, server, sunk = self.run_relay(echo_digest(10_000), scenario)
+        self.assertEqual(bytes(server.bodies[1]), up)
+        self.assertEqual(len(bytes(client.bodies[1])), 10_000)
+        self.assertEqual(sunk[0].response.transport_error, "")
+
     def test_a_stalled_upstream_fails_the_stream_with_a_recorded_error(self):
         # The upstream never reads, so its window never reopens.
         c_app, c_proxy = socket.socketpair()
@@ -383,8 +427,8 @@ class RelayTest(unittest.TestCase):
             except i.H2FlowControlError:
                 pass
             self.assertTrue(client.wait(lambda: 1 in client.reset or sunk, 20))
-            c_app.close()
-            s_app.close()
+            client.close()
+            stalled.close()
             t.join(30)
         failed = [r for r in sunk if r.response.transport_error]
         self.assertEqual(len(failed), 1)
