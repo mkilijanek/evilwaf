@@ -88,17 +88,26 @@ class InterceptorLowLevelTest(unittest.TestCase):
 
     def test_h2connection_methods(self):
         class FakeH2Conn:
+            max_outbound_frame_size = 16384
+
             def __init__(self, config=None):
                 self._sent = b""
+                self._queued = True
 
             def initiate_connection(self):
                 return None
 
             def data_to_send(self, n):
-                return b"x"
+                # Real h2 drains: bytes once, then b"" until more is queued.
+                queued, self._queued = self._queued, False
+                return b"x" if queued else b""
 
             def receive_data(self, data):
+                self._queued = True
                 return ["e"]
+
+            def local_flow_control_window(self, stream_id):
+                return 65535
 
             def send_headers(self, *args, **kwargs):
                 return None
@@ -136,6 +145,11 @@ class InterceptorLowLevelTest(unittest.TestCase):
 
             def data_to_send(self, n):
                 return b""
+
+            max_outbound_frame_size = 16384
+
+            def local_flow_control_window(self, stream_id):
+                return 65535
 
             def receive_data(self, data):
                 raise i.ssl.SSLError("x")
