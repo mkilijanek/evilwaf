@@ -9,7 +9,7 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
-from core.models import ProxyRecord
+from core.models import REQUEST_ID_HEADER, ProxyRecord
 from core.redaction import RedactionPolicy
 
 
@@ -65,6 +65,7 @@ class RecordStore:
             "technique": record.technique_applied,
             "is_https": record.request.is_https,
             "response_time": record.response.response_time,
+            "request_id": record.request.headers.get(REQUEST_ID_HEADER),
         }
 
     def _rotate_spool_if_needed_unlocked(self):

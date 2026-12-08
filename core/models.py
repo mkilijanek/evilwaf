@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+REQUEST_ID_HEADER = "x-evilwaf-request-id"
+"""Internal correlation header: kept on the captured record, never forwarded."""
+
 
 @dataclass
 class InterceptedRequest:
@@ -66,6 +69,52 @@ def header_pairs(
         if k.lower() not in kept:
             pairs.append((k, v))
     return pairs
+
+
+class AmbiguousFraming(ValueError):
+    """The response's length headers cannot be reconciled into one framing."""
+
+
+_HOP_BY_HOP = frozenset(
+    {"transfer-encoding", "connection", "keep-alive", "content-length"}
+)
+
+
+def response_framing(
+    status: int,
+    method: str,
+    body: bytes,
+    pairs: List[Tuple[str, str]],
+) -> Tuple[List[Tuple[str, str]], Optional[str], bool]:
+    """Decide the one correct length framing for an outgoing HTTP/1.1 response.
+
+    Returns ``(headers_without_framing, content_length_or_None, send_body)``.
+    Upstream Content-Length / Transfer-Encoding / Connection are always
+    dropped from ``headers_without_framing`` so the caller adds exactly one
+    length itself.
+
+    * 1xx and 204: no body and no length.
+    * 304 and responses to HEAD: no body; a single valid upstream length is
+      preserved because it describes the entity that was not sent.
+    * everything else: ``len(body)``, including ``0``.
+
+    Raises :class:`AmbiguousFraming` for conflicting or non-numeric
+    Content-Length values, or Content-Length together with Transfer-Encoding.
+    """
+    lengths = {v.strip() for k, v in pairs if k.lower() == "content-length"}
+    has_te = any(k.lower() == "transfer-encoding" for k, _ in pairs)
+    if (
+        (lengths and has_te)
+        or len(lengths) > 1
+        or any(not (v.isascii() and v.isdigit()) for v in lengths)
+    ):
+        raise AmbiguousFraming("conflicting or invalid length headers")
+    kept = [(k, v) for k, v in pairs if k.lower() not in _HOP_BY_HOP]
+    if 100 <= status < 200 or status == 204:
+        return kept, None, False
+    if status == 304 or method.upper() == "HEAD":
+        return kept, (next(iter(lengths)) if lengths else None), False
+    return kept, str(len(body)), True
 
 
 @dataclass

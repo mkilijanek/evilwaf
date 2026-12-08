@@ -127,6 +127,13 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(rec.request.headers["authorization"], "Bearer s3cret")
         self.assertEqual(rec.request.cookies, {"sid": "1"})
 
+    def test_request_correlation_id_survives_redaction(self):
+        rec = make_record()
+        rec.request.headers["x-evilwaf-request-id"] = "abc123"
+        out = RedactionPolicy().record(rec)
+        self.assertEqual(out.request.headers["x-evilwaf-request-id"], "abc123")
+        self.assertEqual(RecordStore.serialize_record(out)["request_id"], "abc123")
+
     def test_raw_policy_stores_unmodified(self):
         rec = make_record()
         self.assertIs(RedactionPolicy("raw").record(rec), rec)

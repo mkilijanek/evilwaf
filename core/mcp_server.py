@@ -35,6 +35,7 @@ from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 from core.managed_storage import ManagedStorage, StoragePolicyError
 from core.destination_policy import DestinationDenied, DestinationPolicy
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
+from core.models import REQUEST_ID_HEADER
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -1624,8 +1625,13 @@ class EvilWAFMCPServer:
             _NoRedirect(),
         )
         request = urllib.request.Request(url, data=body, method=method)
+        # A stable id travels with the request so its record can be found by
+        # identity, not by guessing from buffer length or position.
+        request_id = uuid.uuid4().hex
         for key, value in headers.items():
-            request.add_header(key, value)
+            if key.lower() != REQUEST_ID_HEADER:
+                request.add_header(key, value)
+        request.add_header(REQUEST_ID_HEADER, request_id)
 
         started = time.monotonic()
         status: Optional[int] = None
@@ -1645,6 +1651,7 @@ class EvilWAFMCPServer:
         except Exception as exc:
             error = _internal_error(exc, "request probe")["error_type"]
         return {
+            "request_id": request_id,
             "status_code": status,
             "response_bytes": length,
             "elapsed_seconds": round(time.monotonic() - started, 3),
@@ -1654,9 +1661,12 @@ class EvilWAFMCPServer:
     RECORD_SETTLE_SECONDS = 1.5
 
     def _record_after_send(
-        self, session: ProxySession, before: int, timeout: float
+        self, session: ProxySession, request_id: str, timeout: float
     ) -> Optional[Dict[str, Any]]:
-        """Wait briefly for the record the proxy appends on its own thread.
+        """Wait briefly for the record carrying ``request_id``.
+
+        Matching on the id keeps concurrent calls from taking each other's
+        records and still works once the record buffer is full.
 
         The append happens milliseconds after the response, so the ceiling is
         short: a long wait would only stall a caller whose request produced no
@@ -1664,9 +1674,9 @@ class EvilWAFMCPServer:
         """
         deadline = time.monotonic() + min(timeout, self.RECORD_SETTLE_SECONDS)
         while time.monotonic() < deadline:
-            records = session.interceptor.get_records()
-            if len(records) > before:
-                return self._summarize_record(records[-1])
+            for record in reversed(session.interceptor.get_records()):
+                if record.request.headers.get(REQUEST_ID_HEADER) == request_id:
+                    return self._summarize_record(record)
             time.sleep(0.02)
         return None
 
@@ -1686,12 +1696,11 @@ class EvilWAFMCPServer:
 
         url = _compose_url(target, path)
         body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
-        before = len(session.interceptor.get_records())
         outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
         record = (
             None
             if outcome["transport_error"]
-            else self._record_after_send(session, before, timeout)
+            else self._record_after_send(session, outcome["request_id"], timeout)
         )
 
         return {
@@ -1751,12 +1760,11 @@ class EvilWAFMCPServer:
         url = _compose_url(_record_origin(request, session.target), path)
         body = raw_body.encode("utf-8", "surrogateescape") if raw_body else None
 
-        before = len(records)
         outcome = self._send_through_proxy(session, url, method, headers, body, timeout)
         replayed = (
             None
             if outcome["transport_error"]
-            else self._record_after_send(session, before, timeout)
+            else self._record_after_send(session, outcome["request_id"], timeout)
         )
 
         return {
