@@ -23,6 +23,7 @@ class Base(unittest.TestCase):
             "127.0.0.1", 0, TargetScope([]), **kw
         )
         self.port = self.server.server_address[1]
+        self.sid = self.server.claim()
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.socks = []
@@ -45,7 +46,8 @@ class Base(unittest.TestCase):
     def head(self, extra="", method="POST", accept="application/json"):
         return (
             f"{method} /mcp HTTP/1.1\r\nHost: x\r\n"
-            f"Authorization: Bearer {self.token}\r\nAccept: {accept}\r\n{extra}"
+            f"Authorization: Bearer {self.token}\r\nAccept: {accept}\r\n"
+            f"Mcp-Session-Id: {self.sid}\r\n{extra}"
         ).encode()
 
     def status(self, sock):

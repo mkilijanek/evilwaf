@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- MCP HTTP transport now has explicit single-owner semantics (SEC-007, #105): `initialize` issues an `Mcp-Session-Id` that every later request must present, a second client is refused with `409`, `DELETE` ends only the owner's session, and an idle owner is evicted after 30 minutes. Clients that skip `initialize` or drop the header now get `400`.
+
 ### Added
 - Pinned GitHub Actions to full commit SHAs for supply-chain hardening.
 - Added release smoke workflow (`.github/workflows/release-image-smoke.yml`) to validate Docker build and Trivy scan on PRs and manual runs.
