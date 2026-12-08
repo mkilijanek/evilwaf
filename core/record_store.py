@@ -12,6 +12,14 @@ from typing import Any, Deque, Dict, List, Optional
 from core.models import ProxyRecord
 
 
+def _open_private(path: str, mode: str, truncate: bool = False):
+    """Open ``path`` with 0600 permissions, refusing to follow a symlink."""
+    flags = os.O_CREAT | os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else os.O_CREAT
+    flags |= os.O_WRONLY | (os.O_TRUNC if truncate else os.O_APPEND)
+    fd = os.open(path, flags, 0o600)
+    return os.fdopen(fd, mode, encoding=None if "b" in mode else "utf-8")
+
+
 class RecordStore:
     def __init__(
         self,
@@ -39,7 +47,7 @@ class RecordStore:
             spool_dir = os.path.dirname(self.spool_path)
             if spool_dir:
                 os.makedirs(spool_dir, exist_ok=True)
-            self.spool_fp = open(self.spool_path, "a", encoding="utf-8")
+            self.spool_fp = _open_private(self.spool_path, "a")
 
     @staticmethod
     def serialize_record(record: ProxyRecord) -> Dict[str, Any]:
@@ -73,11 +81,13 @@ class RecordStore:
         with contextlib.suppress(OSError):
             os.remove(rotated)
         os.replace(self.spool_path, rotated)
-        with open(rotated, "rb") as src, gzip.open(gz_path, "wb", compresslevel=6) as dst:
+        with open(rotated, "rb") as src, _open_private(
+            gz_path, "wb", truncate=True
+        ) as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6) as dst:
             dst.write(src.read())
         with contextlib.suppress(OSError):
             os.remove(rotated)
-        self.spool_fp = open(self.spool_path, "a", encoding="utf-8")
+        self.spool_fp = _open_private(self.spool_path, "a")
 
     def spill_record(self, record: ProxyRecord):
         if not self.spool_fp:

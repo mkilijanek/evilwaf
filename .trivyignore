@@ -1,0 +1,7 @@
+# CVE-2025-47273 (setuptools < 78.1.1): false positive.
+# Trivy reads pip/_vendor/vendor.txt in the base image's pip, which lists
+# setuptools 70.3.0 as a vendored pin. setuptools is not installed in the
+# image and pip never calls the vulnerable PackageIndex code.
+# Remove once the python base image ships a pip whose vendor.txt lists
+# setuptools >= 78.1.1. Approved by the repo owner for PR #129.
+CVE-2025-47273

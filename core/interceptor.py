@@ -44,7 +44,15 @@ from chemistry.tcp_options import TCPOptionsManipulator
 from chemistry.tls_rotator import TLSFingerprinter
 from chemistry.tor_rotator import TorRotator
 from chemistry.proxy_rotator import ProxyRotator
-from core.models import AdvisorDecision, InterceptedRequest, InterceptedResponse, ProxyRecord
+from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
+from core.destination_policy import DestinationPolicy
+from core.models import (
+    AdvisorDecision,
+    InterceptedRequest,
+    InterceptedResponse,
+    ProxyRecord,
+    header_pairs,
+)
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
 from core.record_store import RecordStore
 
@@ -399,6 +407,9 @@ class H1Parser:
         headers_raw = raw[:header_end]
         body = raw[header_end:]
 
+        pairs = cls.extract_header_pairs(headers_raw)
+        if cls.ambiguous_framing(pairs):
+            return b"", b""
         hdrs = cls.extract_headers(headers_raw)
         cl_str = hdrs.get("content-length", "")
         te = hdrs.get("transfer-encoding", "").lower()
@@ -464,17 +475,37 @@ class H1Parser:
             buf = buf[sz + 2:]
 
     @classmethod
-    def extract_headers(cls, raw: bytes) -> Dict[str, str]:
-        hdrs: Dict[str, str] = {}
+    def extract_header_pairs(cls, raw: bytes) -> List[Tuple[str, str]]:
+        """Header fields in wire order, repeated fields kept (name case preserved)."""
+        pairs: List[Tuple[str, str]] = []
         end = raw.find(b"\r\n\r\n")
         section = raw[:end] if end != -1 else raw
-        lines = section.split(b"\r\n")[1:]
-        for line in lines:
+        for line in section.split(b"\r\n")[1:]:
             if b":" in line:
                 k, _, v = line.partition(b":")
-                hdrs[k.decode("utf-8", errors="ignore").strip().lower()] = \
-                    v.decode("utf-8", errors="ignore").strip()
-        return hdrs
+                pairs.append((
+                    k.decode("utf-8", errors="ignore").strip(),
+                    v.decode("utf-8", errors="ignore").strip(),
+                ))
+        return pairs
+
+    @classmethod
+    def extract_headers(cls, raw: bytes) -> Dict[str, str]:
+        """Lowercase dict view (last value wins); see extract_header_pairs."""
+        return {k.lower(): v for k, v in cls.extract_header_pairs(raw)}
+
+    @staticmethod
+    def ambiguous_framing(pairs: List[Tuple[str, str]]) -> bool:
+        """True for messages whose body length cannot be determined safely
+        (request-smuggling shapes): conflicting or non-numeric Content-Length,
+        or Content-Length together with Transfer-Encoding."""
+        lengths = {v.strip() for k, v in pairs if k.lower() == "content-length"}
+        has_te = any(k.lower() == "transfer-encoding" for k, _ in pairs)
+        if lengths and has_te:
+            return True
+        if len(lengths) > 1:
+            return True
+        return any(not v.isdigit() for v in lengths)
 
     @classmethod
     def parse_request_line(cls, raw: bytes) -> Optional[Tuple[str, str, str]]:
@@ -501,16 +532,20 @@ class H1Parser:
     @classmethod
     def build_request(cls, req: InterceptedRequest) -> bytes:
         path = req.path or "/"
-        hdrs = {k: v for k, v in req.headers.items()}
-        hdrs.pop("proxy-connection", None)
-        hdrs.pop("proxy-authorization", None)
-        hdrs.pop("transfer-encoding", None)
-        hdrs["host"] = req.host if req.port in (80, 443) else f"{req.host}:{req.port}"
-        hdrs["connection"] = "close"
+        drop = {"proxy-connection", "proxy-authorization", "transfer-encoding",
+                "host", "connection"}
         if req.body:
-            hdrs["content-length"] = str(len(req.body))
+            drop.add("content-length")
+        pairs = [(k, v) for k, v in header_pairs(req.raw_headers, req.headers)
+                 if k.lower() not in drop]
+        pairs.append(
+            ("host", req.host if req.port in (80, 443) else f"{req.host}:{req.port}")
+        )
+        pairs.append(("connection", "close"))
+        if req.body:
+            pairs.append(("content-length", str(len(req.body))))
         lines = [f"{req.method} {path} HTTP/1.1".encode()]
-        for k, v in hdrs.items():
+        for k, v in pairs:
             lines.append(f"{k}: {v}".encode())
         lines += [b"", b""]
         return b"\r\n".join(lines) + req.body
@@ -520,7 +555,9 @@ class H1Parser:
         status_text = resp.status_text or "OK"
         lines = [f"HTTP/1.1 {resp.status_code} {status_text}".encode()]
         skip = {"transfer-encoding", "connection", "keep-alive"}
-        for k, v in resp.headers.items():
+        if resp.body:
+            skip.add("content-length")
+        for k, v in header_pairs(resp.raw_headers, resp.headers):
             if k.lower() not in skip:
                 lines.append(f"{k}: {v}".encode())
         lines.append(b"connection: close")
@@ -576,10 +613,12 @@ class TLSContextFactory:
 class MITMHandshaker:
     """we use override_ip to force tool to pass body direct to server ip not through web """
     def __init__(self, ca: CertificateAuthority, override_ip: Optional[str] = None,
-                 proxy_rotator: Optional[ProxyRotator] = None):
+                 proxy_rotator: Optional[ProxyRotator] = None,
+                 destination_policy: Optional[DestinationPolicy] = None):
         self.ca          = ca
         self.override_ip = override_ip
         self._proxy_rotator = proxy_rotator
+        self._policy = destination_policy
 
     def perform(self, client_sock: socket.socket, hostname: str, port: int) -> Dict[str, Any]:
         result: Dict[str, Any] = {
@@ -598,8 +637,13 @@ class MITMHandshaker:
             client_tls = server_ctx.wrap_socket(client_sock, server_side=True)
 
             connect_host = self.override_ip if self.override_ip else hostname
+            if self._policy is not None:
+                self._policy.check(hostname, port, resolve=False)
+                self._policy.check(connect_host, port, resolve=not self._proxy_rotator)
             if self._proxy_rotator:
                 server_raw = self._proxy_rotator.create_connection(connect_host, port, timeout=15)
+            elif self._policy is not None:
+                server_raw = self._policy.create_connection(connect_host, port, 15)
             else:
                 server_raw = socket.create_connection((connect_host, port), timeout=15)
                 server_raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -699,13 +743,15 @@ class H2SessionHandler:
             return self._handle_h1_to_h1()
 
     def _handle_h2_to_h2(self) -> List[ProxyRecord]:
-        records = []
+        records: "_deque[ProxyRecord]" = _deque(maxlen=MAX_RETAINED_RECORDS)
         client_h2 = self._make_client_h2()
         server_h2 = self._make_server_h2()
         if not client_h2 or not server_h2:
             return self._relay_raw()
 
-        pending: Dict[int, Dict] = {}
+        pending = StreamTable()
+        response_store = StreamTable()
+        reset_events = getattr(h2.events, "StreamReset", ())
 
         def pump_client():
             while True:
@@ -714,11 +760,7 @@ class H2SessionHandler:
                     break
                 for ev in events:
                     if isinstance(ev, h2.events.RequestReceived):
-                        pending[ev.stream_id] = {
-                            "headers": dict(ev.headers),
-                            "body": b"",
-                            "done": False,
-                        }
+                        pending.open(ev.stream_id, dict(ev.headers))
                         server_stream_id = ev.stream_id
                         try:
                             server_h2.send_headers(
@@ -731,8 +773,7 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
-                        if sid in pending:
-                            pending[sid]["body"] += ev.data
+                        pending.append_body(sid, ev.data)
                         try:
                             client_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
                             client_h2._flush()
@@ -745,13 +786,16 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
-                        if sid in pending:
-                            pending[sid]["done"] = True
+                        pending.mark_done(sid)
                         try:
                             server_h2.conn.end_stream(sid)
                             server_h2._flush()
                         except Exception:
                             pass
+
+                    elif isinstance(ev, reset_events):
+                        pending.pop(ev.stream_id)
+                        response_store.pop(ev.stream_id)
 
                     elif isinstance(ev, h2.events.WindowUpdated):
                         pass
@@ -760,7 +804,6 @@ class H2SessionHandler:
                         return
 
         def pump_server():
-            response_store: Dict[int, Dict] = {}
             while True:
                 events = server_h2.recv_events(timeout=30)
                 if not events:
@@ -768,10 +811,7 @@ class H2SessionHandler:
                 for ev in events:
                     if isinstance(ev, h2.events.ResponseReceived):
                         sid = ev.stream_id
-                        response_store[sid] = {
-                            "headers": dict(ev.headers),
-                            "body": b"",
-                        }
+                        response_store.open(sid, dict(ev.headers))
                         try:
                             client_h2.send_headers(
                                 sid,
@@ -783,8 +823,7 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
-                        if sid in response_store:
-                            response_store[sid]["body"] += ev.data
+                        response_store.append_body(sid, ev.data)
                         try:
                             server_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
                             server_h2._flush()
@@ -797,9 +836,9 @@ class H2SessionHandler:
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
-                        if sid in response_store and sid in pending:
-                            req_info = pending[sid]
-                            resp_info = response_store[sid]
+                        req_info = pending.pop(sid)
+                        resp_info = response_store.pop(sid)
+                        if req_info is not None and resp_info is not None:
                             status = int(resp_info["headers"].get(":status", 0))
                             req = InterceptedRequest(
                                 timestamp=time.time(),
@@ -840,6 +879,10 @@ class H2SessionHandler:
                         except Exception:
                             pass
 
+                    elif isinstance(ev, reset_events):
+                        pending.pop(ev.stream_id)
+                        response_store.pop(ev.stream_id)
+
                     elif isinstance(ev, h2.events.ConnectionTerminated):
                         return
 
@@ -858,7 +901,7 @@ class H2SessionHandler:
             server_h2.close()
         except Exception:
             pass
-        return records
+        return list(records)
 
     def _handle_h1_to_h1(self) -> List[ProxyRecord]:
         records = []
@@ -875,6 +918,7 @@ class H2SessionHandler:
                 break
             method, path, version = parsed
             hdrs = H1Parser.extract_headers(req_headers_raw)
+            raw_hdrs = H1Parser.extract_header_pairs(req_headers_raw)
 
             req = InterceptedRequest(
                 timestamp=time.time(),
@@ -884,6 +928,7 @@ class H2SessionHandler:
                 port=self.port,
                 url=f"https://{self.host}:{self.port}{path}",
                 headers=hdrs,
+                raw_headers=raw_hdrs,
                 body=req_body,
                 is_https=True,
                 http_version="1.1",
@@ -910,6 +955,7 @@ class H2SessionHandler:
                 resp.status_code = pr[1]
                 resp.status_text = pr[2]
             resp.headers = H1Parser.extract_headers(resp_headers_raw)
+            resp.raw_headers = H1Parser.extract_header_pairs(resp_headers_raw)
             resp.body = resp_body
 
             if self.callbacks.get("response"):
@@ -930,6 +976,7 @@ class H2SessionHandler:
                             resp.status_code = pr2[1]
                             resp.status_text = pr2[2]
                         resp.headers = H1Parser.extract_headers(rh2)
+                        resp.raw_headers = H1Parser.extract_header_pairs(rh2)
                         resp.body = rb2
                 except Exception:
                     pass
@@ -1008,6 +1055,8 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class Interceptor:
+    _policy: Optional[DestinationPolicy] = None
+
     def __init__(
         self,
         listen_host: str = "127.0.0.1",
@@ -1022,7 +1071,9 @@ class Interceptor:
         record_limit: int = 20000,
         record_spool_path: Optional[str] = None,
         record_spool_max_bytes: int = 50 * 1024 * 1024,
+        destination_policy: Optional[DestinationPolicy] = None,
     ):
+        self._policy = destination_policy
         self._host = listen_host
         self._port = listen_port
         self._override_ip = override_ip
@@ -1042,6 +1093,7 @@ class Interceptor:
             self.ca,
             override_ip=self._override_ip,
             proxy_rotator=self._proxy_rotator,
+            destination_policy=destination_policy,
         )
         self._forwarder = Forwarder()
 
@@ -1079,6 +1131,11 @@ class Interceptor:
         return code in {403, 406, 407, 409, 418, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526}
 
     def _create_upstream_connection(self, host: str, port: int, timeout: int = 15) -> socket.socket:
+        if self._policy is not None:
+            if self._proxy_rotator:
+                self._policy.check(host, port, resolve=False)
+            else:
+                return self._policy.create_connection(host, port, timeout)
         if self._proxy_rotator:
             return self._proxy_rotator.create_connection(host, port, timeout)
         sock = socket.create_connection((host, port), timeout=timeout)
@@ -1116,6 +1173,7 @@ class Interceptor:
                     resp.status_code = pr[1]
                     resp.status_text = pr[2]
                 resp.headers = H1Parser.extract_headers(resp_headers_raw)
+                resp.raw_headers = H1Parser.extract_header_pairs(resp_headers_raw)
                 resp.body = resp_body
                 resp.is_https = parsed.scheme == "https"
             resp.response_time = time.time() - start
@@ -1213,6 +1271,7 @@ class Interceptor:
                 req.method = self.command
                 req.path = self.path
                 req.headers = {k.lower(): v for k, v in self.headers.items()}
+                req.raw_headers = list(self.headers.items())
                 req.host = self.headers.get("Host", "")
                 parsed = urlparse(self.path)
                 if parsed.scheme and parsed.netloc:
@@ -1405,6 +1464,7 @@ def create_interceptor(
     record_limit: int = 20000,
     record_spool_path: Optional[str] = None,
     record_spool_max_bytes: int = 50 * 1024 * 1024,
+    destination_policy: Optional[DestinationPolicy] = None,
 ) -> Interceptor:
     return Interceptor(
         listen_host=listen_host,
@@ -1419,5 +1479,6 @@ def create_interceptor(
         record_limit=record_limit,
         record_spool_path=record_spool_path,
         record_spool_max_bytes=record_spool_max_bytes,
-    )    
+        destination_policy=destination_policy,
+    )
     

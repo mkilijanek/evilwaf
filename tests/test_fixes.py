@@ -98,7 +98,7 @@ class FixesTest(unittest.TestCase):
             pass
 
         class DummyHandshaker:
-            def __init__(self, ca, override_ip=None, proxy_rotator=None):
+            def __init__(self, ca, override_ip=None, proxy_rotator=None, destination_policy=None):
                 captured["override_ip"] = override_ip
 
         class DummyTor:
