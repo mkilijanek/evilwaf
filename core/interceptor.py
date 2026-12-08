@@ -371,6 +371,14 @@ class H2Connection:
                 pass
 
 
+MAX_HEADER_BYTES = 64 * 1024
+MAX_MESSAGE_BODY = 32 * 1024 * 1024
+
+
+class MessageTooLarge(ValueError):
+    """An HTTP/1 message exceeded its header or body byte budget."""
+
+
 class H1Parser:
     REQ_RE = re.compile(
         rb"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|TRACE|CONNECT)\s+(\S+)\s+HTTP/(\d\.\d)\r?\n",
@@ -399,8 +407,9 @@ class H1Parser:
                 if not raw and chunk[:3] == b"PRI":
                     return b"", b""
                 raw += chunk
-                if len(raw) > 131072:
-                    break
+                end = raw.find(b"\r\n\r\n")
+                if (end + 4 if end >= 0 else len(raw)) > MAX_HEADER_BYTES:
+                    raise MessageTooLarge(f"headers exceed {MAX_HEADER_BYTES} bytes")
         except (socket.timeout, ssl.SSLError, OSError):
             return b"", b""
 
@@ -420,6 +429,8 @@ class H1Parser:
 
         if cl_str.strip().isdigit():
             total = int(cl_str.strip())
+            if total > MAX_MESSAGE_BODY:
+                raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
             remaining = total - len(body)
             while remaining > 0:
                 try:
@@ -463,8 +474,8 @@ class H1Parser:
             if sz == 0:
                 return body
 
-            if sz > 50 * 1024 * 1024:
-                return body
+            if len(body) + sz > MAX_MESSAGE_BODY:
+                raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
 
             while len(buf) < sz + 2:
                 try:
@@ -916,7 +927,10 @@ class H2SessionHandler:
     def _handle_h1_to_h1(self) -> List[ProxyRecord]:
         records = []
         while True:
-            req_headers_raw, req_body = H1Parser.read_message(self.client_tls, timeout=30)
+            try:
+                req_headers_raw, req_body = H1Parser.read_message(self.client_tls, timeout=30)
+            except MessageTooLarge:
+                break
             if not req_headers_raw:
                 break
             if req_headers_raw[:3] == b"PRI":
@@ -955,7 +969,10 @@ class H2SessionHandler:
             except Exception:
                 break
 
-            resp_headers_raw, resp_body = H1Parser.read_message(self.server_tls, timeout=30)
+            try:
+                resp_headers_raw, resp_body = H1Parser.read_message(self.server_tls, timeout=30)
+            except MessageTooLarge:
+                break
             if not resp_headers_raw:
                 break
 
