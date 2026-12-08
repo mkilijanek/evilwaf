@@ -16,6 +16,7 @@ from typing import Any, Dict, Optional
 
 MAX_TRACKED_STREAMS = 256
 MAX_CAPTURED_BODY = 1024 * 1024
+MAX_TOTAL_STREAM_BODY = 32 * 1024 * 1024
 MAX_RETAINED_RECORDS = 1000
 
 
@@ -24,7 +25,10 @@ class StreamTable:
         self,
         max_streams: int = MAX_TRACKED_STREAMS,
         max_body: int = MAX_CAPTURED_BODY,
+        max_total_body: int = MAX_TOTAL_STREAM_BODY,
     ) -> None:
+        self._max_total_body = max(0, max_total_body)
+        self._total_body = 0
         self._streams: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
         self._lock = threading.Lock()
         self._max_streams = max(1, max_streams)
@@ -40,18 +44,23 @@ class StreamTable:
             }
             self._streams.move_to_end(stream_id)
             while len(self._streams) > self._max_streams:
-                self._streams.popitem(last=False)
+                _, evicted = self._streams.popitem(last=False)
+                self._total_body -= len(evicted["body"])
 
     def append_body(self, stream_id: int, data: bytes) -> None:
         with self._lock:
             entry = self._streams.get(stream_id)
             if entry is None:
                 return
-            room = self._max_body - len(entry["body"])
+            room = min(
+                self._max_body - len(entry["body"]),
+                self._max_total_body - self._total_body,
+            )
             if len(data) > room:
                 entry["truncated"] = True
                 data = data[: max(room, 0)]
             entry["body"] += data
+            self._total_body += len(data)
 
     def mark_done(self, stream_id: int) -> None:
         with self._lock:
@@ -61,7 +70,10 @@ class StreamTable:
 
     def pop(self, stream_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
-            return self._streams.pop(stream_id, None)
+            entry = self._streams.pop(stream_id, None)
+            if entry is not None:
+                self._total_body -= len(entry["body"])
+            return entry
 
     def __contains__(self, stream_id: int) -> bool:
         with self._lock:
