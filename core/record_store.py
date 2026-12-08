@@ -10,7 +10,7 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
-from core.models import ProxyRecord
+from core.models import REQUEST_ID_HEADER, ProxyRecord
 
 
 CAPTURE_BODY_LIMIT = 1024 * 1024
@@ -84,6 +84,7 @@ class RecordStore:
             "response_time": record.response.response_time,
             "request_body_truncated": record.request.body_truncated,
             "response_body_truncated": record.response.body_truncated,
+            "request_id": record.request.headers.get(REQUEST_ID_HEADER),
         }
 
     def _rotate_spool_if_needed_unlocked(self):

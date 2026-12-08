@@ -14,6 +14,7 @@ from core.models import (
     InterceptedResponse,
     ProxyRecord,
     header_pairs,
+    response_framing,
 )
 
 
@@ -187,18 +188,22 @@ class Forwarder:
             if response.status_code == 0:
                 response.status_code = 502
                 response.status_text = "Bad Gateway"
+            # Decide framing before anything is written: ambiguous length
+            # headers are refused rather than forwarded.
+            headers, length, send_body = response_framing(
+                response.status_code,
+                handler.command,
+                response.body,
+                header_pairs(response.raw_headers, response.headers),
+            )
             handler.send_response(response.status_code, response.status_text)
-            skip = {"transfer-encoding", "connection", "keep-alive"}
-            if response.body:
-                skip.add("content-length")
-            for k, v in header_pairs(response.raw_headers, response.headers):
-                if k.lower() not in skip:
-                    handler.send_header(k, v)
+            for k, v in headers:
+                handler.send_header(k, v)
             handler.send_header("Connection", "close")
-            if response.body:
-                handler.send_header("Content-Length", str(len(response.body)))
+            if length is not None:
+                handler.send_header("Content-Length", length)
             handler.end_headers()
-            if response.body and handler.command != "HEAD":
+            if send_body and response.body:
                 handler.wfile.write(response.body)
             return True
         except Exception:

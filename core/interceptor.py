@@ -45,13 +45,17 @@ from chemistry.tls_rotator import TLSFingerprinter
 from chemistry.tor_rotator import TorRotator
 from chemistry.proxy_rotator import ProxyRotator
 from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
+from core.authority import AuthorityError, format_authority, parse_authority
 from core.destination_policy import DestinationPolicy
 from core.models import (
     AdvisorDecision,
+    AmbiguousFraming,
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
+    REQUEST_ID_HEADER,
     header_pairs,
+    response_framing,
 )
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
 from core.record_store import RecordStore
@@ -544,13 +548,13 @@ class H1Parser:
     def build_request(cls, req: InterceptedRequest) -> bytes:
         path = req.path or "/"
         drop = {"proxy-connection", "proxy-authorization", "transfer-encoding",
-                "host", "connection"}
+                "host", "connection", REQUEST_ID_HEADER}
         if req.body:
             drop.add("content-length")
         pairs = [(k, v) for k, v in header_pairs(req.raw_headers, req.headers)
                  if k.lower() not in drop]
         pairs.append(
-            ("host", req.host if req.port in (80, 443) else f"{req.host}:{req.port}")
+            ("host", format_authority(req.host, None if req.port in (80, 443) else req.port))
         )
         pairs.append(("connection", "close"))
         if req.body:
@@ -562,20 +566,26 @@ class H1Parser:
         return b"\r\n".join(lines) + req.body
 
     @classmethod
-    def build_response(cls, resp: InterceptedResponse) -> bytes:
+    def build_response(cls, resp: InterceptedResponse, request_method: str = "GET") -> bytes:
+        """Serialize a response with exactly one correct length framing.
+
+        Raises :class:`AmbiguousFraming` for conflicting length headers.
+        """
+        headers, length, send_body = response_framing(
+            resp.status_code,
+            request_method,
+            resp.body,
+            header_pairs(resp.raw_headers, resp.headers),
+        )
         status_text = resp.status_text or "OK"
         lines = [f"HTTP/1.1 {resp.status_code} {status_text}".encode()]
-        skip = {"transfer-encoding", "connection", "keep-alive"}
-        if resp.body:
-            skip.add("content-length")
-        for k, v in header_pairs(resp.raw_headers, resp.headers):
-            if k.lower() not in skip:
-                lines.append(f"{k}: {v}".encode())
+        for k, v in headers:
+            lines.append(f"{k}: {v}".encode())
         lines.append(b"connection: close")
-        if resp.body:
-            lines.append(f"content-length: {len(resp.body)}".encode())
+        if length is not None:
+            lines.append(f"content-length: {length}".encode())
         lines += [b"", b""]
-        return b"\r\n".join(lines) + resp.body
+        return b"\r\n".join(lines) + (resp.body if send_body else b"")
 
 
 class TLSContextFactory:
@@ -940,7 +950,7 @@ class H2SessionHandler:
                 path=path,
                 host=self.host,
                 port=self.port,
-                url=f"https://{self.host}:{self.port}{path}",
+                url=f"https://{format_authority(self.host, self.port)}{path}",
                 headers=hdrs,
                 raw_headers=raw_hdrs,
                 body=req_body,
@@ -998,7 +1008,10 @@ class H2SessionHandler:
                 except Exception:
                     pass
 
-            out = H1Parser.build_response(resp)
+            try:
+                out = H1Parser.build_response(resp, req.method)
+            except AmbiguousFraming:
+                break
             try:
                 self.client_tls.sendall(out)
             except Exception:
@@ -1290,20 +1303,23 @@ class Interceptor:
                 req.headers = {k.lower(): v for k, v in self.headers.items()}
                 req.raw_headers = list(self.headers.items())
                 req.host = self.headers.get("Host", "")
-                parsed = urlparse(self.path)
-                if parsed.scheme and parsed.netloc:
+                try:
+                    parsed = urlparse(self.path)
+                except ValueError as exc:
+                    raise AuthorityError(f"bad request target: {exc}") from exc
+                absolute = bool(parsed.scheme and parsed.netloc)
+                if absolute:
                     req.url = self.path
-                    req.host = parsed.netloc
-                else:
-                    req.url = f"http://{req.host}{self.path}"
-                req.port = 80
-                if ":" in req.host and not req.host.startswith("["):
-                    h, _, p = req.host.rpartition(":")
-                    req.host = h
                     try:
-                        req.port = int(p)
-                    except Exception:
-                        pass
+                        req.host = parsed.hostname or ""
+                        req.port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    except ValueError as exc:
+                        raise AuthorityError(f"bad URL authority: {exc}") from exc
+                    parse_authority(format_authority(req.host, req.port))
+                else:
+                    req.host, req.port = parse_authority(req.host, 80)
+                if not absolute:
+                    req.url = f"http://{format_authority(req.host, req.port)}{self.path}"
                 cookie_hdr = self.headers.get("Cookie", "")
                 if cookie_hdr:
                     for part in cookie_hdr.split(";"):
@@ -1338,6 +1354,11 @@ class Interceptor:
                     if interceptor_ref._callbacks["record"]:
                         interceptor_ref._callbacks["record"](record)
                     interceptor_ref._forwarder.forward(resp, self)
+                except AuthorityError as e:
+                    try:
+                        self.send_error(400, f"bad request authority: {e}")
+                    except Exception:
+                        pass
                 except Exception as e:
                     try:
                         self.send_error(502, str(e))
@@ -1353,9 +1374,11 @@ class Interceptor:
             def do_OPTIONS(self): self._dispatch()
 
             def do_CONNECT(self):
-                parts = self.path.split(":")
-                remote_host = parts[0]
-                remote_port = int(parts[1]) if len(parts) > 1 else 443
+                try:
+                    remote_host, remote_port = parse_authority(self.path, 443)
+                except AuthorityError as exc:
+                    self.send_error(400, f"bad CONNECT authority: {exc}")
+                    return
                 if interceptor_ref.intercept_https:
                     self.send_response(200, "Connection Established")
                     self.send_header("Proxy-Agent", "EvilWAF")
@@ -1465,7 +1488,7 @@ class Interceptor:
         return self._running
 
     def get_listen_address(self) -> str:
-        return f"{self._host}:{self._port}"
+        return format_authority(self._host, self._port)
 
 
 def create_interceptor(

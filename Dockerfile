@@ -1,5 +1,5 @@
 # Base image
-FROM python:3.14-slim
+FROM python:3.15-slim
 
 # Metadata
 # ARG so the version lives in one place and can be stamped at build time:

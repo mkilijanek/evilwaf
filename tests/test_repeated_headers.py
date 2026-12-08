@@ -41,10 +41,16 @@ class RepeatedHeadersTest(unittest.TestCase):
         self.assertIn(b"Set-Cookie: b=2; HttpOnly\r\n", out)
         self.assertEqual(out.lower().count(b"content-length:"), 1)
 
-    def test_build_response_keeps_length_for_bodyless_response(self):
+    def test_build_response_keeps_entity_length_only_for_head(self):
+        raw = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
+        out = i.H1Parser.build_response(response_from(raw, body=b""), "HEAD")
+        self.assertIn(b"content-length: 9", out)
+
+    def test_build_response_never_forwards_a_stale_length_for_an_empty_get(self):
         raw = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"
         out = i.H1Parser.build_response(response_from(raw, body=b""))
-        self.assertIn(b"Content-Length: 9", out)
+        self.assertIn(b"content-length: 0", out)
+        self.assertNotIn(b"Content-Length: 9", out)
 
     def test_dict_edits_override_raw_pairs(self):
         resp = response_from()
