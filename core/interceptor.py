@@ -4,6 +4,7 @@ import contextlib
 import datetime
 import ipaddress
 import os
+import queue as _queue
 import re
 import secrets
 import select
@@ -936,9 +937,34 @@ class H2SessionHandler:
                     type(exc).__name__,
                 )
 
+        def start_reader(conn):
+            """Read a connection on its own thread, apart from forwarding.
+
+            A pump that blocks forwarding (waiting on the other side's flow
+            control window) must not stop reading its own socket: the
+            WINDOW_UPDATE that would unblock the other pump arrives on it.
+            With reads and forwards on one thread, two blocked pumps wait on
+            each other forever. Unacknowledged DATA is bounded by the windows,
+            so the queue is bounded by the protocol rather than a guess.
+            """
+            q: "_queue.Queue" = _queue.Queue()
+
+            def read():
+                while True:
+                    evs = conn.recv_events(timeout=30)
+                    q.put(evs or None)
+                    if not evs:
+                        return
+
+            threading.Thread(target=read, daemon=True).start()
+            return q
+
+        client_q = start_reader(client_h2)
+        server_q = start_reader(server_h2)
+
         def pump_client():
             while True:
-                events = client_h2.recv_events(timeout=30)
+                events = client_q.get()
                 if not events:
                     break
                 for ev in events:
@@ -983,7 +1009,7 @@ class H2SessionHandler:
 
         def pump_server():
             while True:
-                events = server_h2.recv_events(timeout=30)
+                events = server_q.get()
                 if not events:
                     break
                 for ev in events:
