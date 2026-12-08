@@ -51,8 +51,10 @@ jobs:
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore:/.trivyignore:ro" \
             aquasec/trivy:0.57.1 image \
             --severity CRITICAL,HIGH \
             --ignore-unfixed \
+            --ignorefile /.trivyignore \
             --exit-code 1 \
             evilwaf:smoke
