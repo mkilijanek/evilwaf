@@ -3,9 +3,9 @@ import unittest
 from http.server import BaseHTTPRequestHandler
 from unittest import mock
 
-import core.interceptor as i
-from core.models import AmbiguousFraming, InterceptedResponse, response_framing
-from core.pipeline import Forwarder
+import evilwaf.core.interceptor as i
+from evilwaf.core.models import AmbiguousFraming, InterceptedResponse, response_framing
+from evilwaf.core.pipeline import Forwarder
 
 
 def resp(status=200, body=b"", raw=None, headers=None):

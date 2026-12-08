@@ -7,14 +7,14 @@ repository's locked dependency set, ``pip-audit`` surface and coverage
 gate stay unchanged.
 
 Every tool that generates outbound traffic resolves its target through
-:mod:`core.mcp_scope` first. The scope is empty unless the operator sets
+:mod:`evilwaf.core.mcp_scope` first. The scope is empty unless the operator sets
 ``EVILWAF_MCP_ALLOWED_TARGETS`` or ``EVILWAF_MCP_SCOPE_FILE``, so an
 unconfigured server cannot be used to probe anything.
 
 Run with::
 
     EVILWAF_MCP_ALLOWED_TARGETS=target.example.com \
-        python3 -m core.mcp_server
+        python3 -m evilwaf.core.mcp_server
 """
 
 from __future__ import annotations
@@ -32,10 +32,10 @@ import uuid
 from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
-from core.managed_storage import ManagedStorage, StoragePolicyError
-from core.destination_policy import DestinationDenied, DestinationPolicy
-from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
-from core.models import REQUEST_ID_HEADER
+from evilwaf.core.managed_storage import ManagedStorage, StoragePolicyError
+from evilwaf.core.destination_policy import DestinationDenied, DestinationPolicy
+from evilwaf.core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
+from evilwaf.core.models import REQUEST_ID_HEADER
 
 PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -1336,7 +1336,7 @@ class EvilWAFMCPServer:
     def _make_interceptor(self, **kwargs: Any) -> Any:
         if self._interceptor_factory is not None:
             return self._interceptor_factory(**kwargs)
-        from core.interceptor import create_interceptor
+        from evilwaf.core.interceptor import create_interceptor
 
         return create_interceptor(**kwargs)
 
@@ -1546,7 +1546,7 @@ class EvilWAFMCPServer:
 
     @staticmethod
     def _summarize_record(record: Any) -> Dict[str, Any]:
-        from core.record_store import RecordStore
+        from evilwaf.core.record_store import RecordStore
 
         return dict(RecordStore.serialize_record(record))
 
@@ -1834,7 +1834,7 @@ class EvilWAFMCPServer:
 
         import requests
 
-        from core.waf_detector import WAFDetector
+        from evilwaf.core.waf_detector import WAFDetector
 
         url = target if "//" in target else f"https://{target}"
         detector = WAFDetector()
@@ -1863,7 +1863,7 @@ class EvilWAFMCPServer:
         }
 
     def _tool_waf_list_signatures(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        from core.waf_detector import WAFDetector
+        from evilwaf.core.waf_detector import WAFDetector
 
         detector = WAFDetector()
         waf_name = _str_arg(args, "waf_name", required=False)
@@ -1922,7 +1922,7 @@ class EvilWAFMCPServer:
     )
 
     def _make_hunter(self, host: str, args: Dict[str, Any], **extra: Any) -> Any:
-        from chemistry.origin_server_ip import OriginServerIPHunter
+        from evilwaf.chemistry.origin_server_ip import OriginServerIPHunter
 
         return OriginServerIPHunter(
             domain=host,
@@ -2171,7 +2171,7 @@ class EvilWAFMCPServer:
         payload: Dict[str, Any] = {}
 
         try:
-            from chemistry.tor_rotator import TorRotator
+            from evilwaf.chemistry.tor_rotator import TorRotator
 
             tor = TorRotator()
             payload["tor"] = {
@@ -2182,7 +2182,7 @@ class EvilWAFMCPServer:
             payload["tor"] = {"available": False, **_internal_error(exc, "tor")}
 
         try:
-            from chemistry.tcp_options import TCPOptionsManipulator
+            from evilwaf.chemistry.tcp_options import TCPOptionsManipulator
 
             tcp = TCPOptionsManipulator()
             payload["tcp"] = {"profile": dict(tcp.get_profile() or {})}
@@ -2190,7 +2190,7 @@ class EvilWAFMCPServer:
             payload["tcp"] = {"available": False, **_internal_error(exc, "tcp")}
 
         try:
-            from chemistry.tls_rotator import TLSFingerprinter
+            from evilwaf.chemistry.tls_rotator import TLSFingerprinter
 
             tls = TLSFingerprinter()
             payload["tls"] = {"profiles": list(getattr(tls, "PROFILES", []) or [])}
@@ -2206,7 +2206,7 @@ class EvilWAFMCPServer:
         profile = _str_arg(args, "profile", required=False)
 
         if layer == "tor":
-            from chemistry.tor_rotator import TorRotator
+            from evilwaf.chemistry.tor_rotator import TorRotator
 
             tor = TorRotator()
             if _bool_arg(args, "verify", False):
@@ -2225,13 +2225,13 @@ class EvilWAFMCPServer:
             }
 
         if layer == "tcp":
-            from chemistry.tcp_options import TCPOptionsManipulator
+            from evilwaf.chemistry.tcp_options import TCPOptionsManipulator
 
             tcp = TCPOptionsManipulator()
             selected = tcp.get_profile(profile) if profile else tcp.rotate()
             return {"layer": "tcp", "rotated": True, "profile": dict(selected or {})}
 
-        from chemistry.tls_rotator import TLSFingerprinter
+        from evilwaf.chemistry.tls_rotator import TLSFingerprinter
 
         tls = TLSFingerprinter()
         if profile:
@@ -2392,7 +2392,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "every traffic-generating tool will refuse.\n"
         )
     if args.transport == "http":
-        from core.mcp_http import serve_http
+        from evilwaf.core.mcp_http import serve_http
 
         return serve_http(
             host=args.host,

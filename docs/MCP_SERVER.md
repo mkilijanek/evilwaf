@@ -73,7 +73,7 @@ EVILWAF_MCP_ALLOWED_TARGETS=app.example.com evilwaf-mcp
 Without installing, the module form works from a clone:
 
 ```bash
-EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m core.mcp_server
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m evilwaf.core.mcp_server
 ```
 
 The server reads newline-delimited JSON-RPC 2.0 on stdin and writes responses
@@ -104,7 +104,7 @@ From a clone, without installing:
   "mcpServers": {
     "evilwaf": {
       "command": "/path/to/.venv/bin/python3",
-      "args": ["-m", "core.mcp_server"],
+      "args": ["-m", "evilwaf.core.mcp_server"],
       "cwd": "/path/to/evilwaf",
       "env": {
         "EVILWAF_MCP_ALLOWED_TARGETS": "app.example.com,*.staging.example.com"
@@ -118,18 +118,13 @@ Point `command` at the virtualenv's interpreter or script rather than a bare
 `python3`, so the server gets the environment its dependencies are installed
 in. The proxy, detector and recon tools import those lazily on first use.
 
-### Packaging note: top-level package names
+### Packaging note: namespaced package
 
-The distribution installs `core` and `chemistry` as **bare top-level
-packages**, because that is how they are laid out in the repository. Both are
-generic enough to collide with another distribution that ships the same name,
-so this project is deliberately **not published to any index** as it stands.
-
-Installing it into a dedicated virtualenv, as above, is safe and supported —
-the collision only matters in a shared environment. Moving the modules under
-an `evilwaf.` namespace is the prerequisite for publishing; it touches every
-import in the codebase and every test, so it is tracked separately rather
-than folded into the packaging change.
+All modules live under the `evilwaf` namespace (`evilwaf.core`,
+`evilwaf.chemistry`), with no bare top-level `core` or `chemistry` package in
+the installed distribution. That removes the name-collision risk that
+previously kept this project off any index, so publishing it is now
+possible.
 
 ## Sessions
 
@@ -178,7 +173,7 @@ Unchanged, and still the default. A client launches the server as a
 subprocess and speaks newline-delimited JSON-RPC over the pipes.
 
 ```
-python3 -m core.mcp_server
+python3 -m evilwaf.core.mcp_server
 ```
 
 ### Streamable HTTP
@@ -186,7 +181,7 @@ python3 -m core.mcp_server
 For a networked client, or one shared between clients:
 
 ```
-python3 -m core.mcp_server --transport http --host 127.0.0.1 --port 8765
+python3 -m evilwaf.core.mcp_server --transport http --host 127.0.0.1 --port 8765
 ```
 
 | Method | Path | Purpose |
@@ -234,7 +229,7 @@ The `core/mcp_scope.py` allowlist still applies per call and is **not
 reachable from the wire**: no request can widen it.
 
 ```
-$ python3 -m core.mcp_server --transport http --host 0.0.0.0
+$ python3 -m evilwaf.core.mcp_server --transport http --host 0.0.0.0
 evilwaf-mcp: refusing to bind '0.0.0.0': an HTTP-reachable EvilWAF is an
 HTTP-reachable scanner. Pass --allow-remote to override, and only behind
 your own authentication.
@@ -465,7 +460,7 @@ fixed port when several sessions or test runs may overlap.
 - `EvilWAFMCPServer.handle_message(dict) -> Optional[dict]` is transport-free,
   which is what makes the server unit-testable without pipes. `serve()` is the
   only part that touches stdio.
-- Heavy subsystems (`requests`, `chemistry.*`, `core.interceptor`) are imported
+- Heavy subsystems (`requests`, `evilwaf.chemistry.*`, `evilwaf.core.interceptor`) are imported
   inside tool implementations, so a missing optional dependency degrades one
   tool instead of preventing the server from starting.
 - The proxy session is a single guarded instance; `proxy_start` refuses while

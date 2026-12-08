@@ -7,8 +7,8 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i
-from core.record_store import RecordStore
+import evilwaf.core.interceptor as i
+from evilwaf.core.record_store import RecordStore
 
 
 class InterceptorTargetedTest(unittest.TestCase):
@@ -90,7 +90,7 @@ class InterceptorTargetedTest(unittest.TestCase):
 
         sock = mock.Mock()
         sock.recv.return_value = b""
-        with mock.patch("core.interceptor.h2", fake_h2, create=True):
+        with mock.patch("evilwaf.core.interceptor.h2", fake_h2, create=True):
             c = i.H2Connection(sock, is_server=False)
             c.initiate()
             self.assertEqual(c.recv_events(), [])
@@ -432,9 +432,9 @@ class InterceptorTargetedTest(unittest.TestCase):
         parsed2 = h2._parse_request()
         self.assertEqual(parsed2.query_params.get("z"), ["1"])
 
-        with mock.patch("core.interceptor.BaseHTTPRequestHandler.handle_one_request", side_effect=OSError()):
+        with mock.patch("evilwaf.core.interceptor.BaseHTTPRequestHandler.handle_one_request", side_effect=OSError()):
             h.handle_one_request()
-        with mock.patch("core.interceptor.BaseHTTPRequestHandler.handle", side_effect=BrokenPipeError()):
+        with mock.patch("evilwaf.core.interceptor.BaseHTTPRequestHandler.handle", side_effect=BrokenPipeError()):
             h.handle()
 
         inter._handle_tunnel = i.Interceptor._handle_tunnel.__get__(inter, i.Interceptor)

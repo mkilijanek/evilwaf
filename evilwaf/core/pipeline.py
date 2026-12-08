@@ -5,10 +5,10 @@ import threading
 from http.server import BaseHTTPRequestHandler
 from typing import Any, Dict, Optional
 
-from chemistry.tcp_options import TCPOptionsManipulator
-from chemistry.tls_rotator import TLSFingerprinter
-from chemistry.tor_rotator import TorRotator
-from core.models import (
+from evilwaf.chemistry.tcp_options import TCPOptionsManipulator
+from evilwaf.chemistry.tls_rotator import TLSFingerprinter
+from evilwaf.chemistry.tor_rotator import TorRotator
+from evilwaf.core.models import (
     AdvisorDecision,
     InterceptedRequest,
     InterceptedResponse,

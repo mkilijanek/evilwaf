@@ -1,6 +1,6 @@
 """Central, fail-closed destination policy for outbound traffic.
 
-``core.mcp_scope.TargetScope`` answers "is this *name* authorized?". That is
+``evilwaf.core.mcp_scope.TargetScope`` answers "is this *name* authorized?". That is
 not enough on its own: a name can resolve to an internal address (DNS
 rebinding, SSRF), a redirect can send the client somewhere else, and the
 proxy engine connects on its own without going through the MCP tools.
@@ -26,7 +26,7 @@ import socket
 from typing import Any, Callable, Iterable, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 
-from core.mcp_scope import ScopeError, TargetScope, extract_host
+from evilwaf.core.mcp_scope import ScopeError, TargetScope, extract_host
 
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 DEFAULT_MAX_REDIRECTS = 5

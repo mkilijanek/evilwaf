@@ -4,14 +4,14 @@ import unittest
 import urllib.request
 from unittest import mock
 
-import core.interceptor as i
-from core.models import (
+import evilwaf.core.interceptor as i
+from evilwaf.core.models import (
     REQUEST_ID_HEADER,
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
 )
-from core.record_store import RecordStore
+from evilwaf.core.record_store import RecordStore
 
 from _deps import install_dependency_stubs
 

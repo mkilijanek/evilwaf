@@ -6,9 +6,9 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i
-from core.models import header_pairs
-from core.pipeline import Forwarder
+import evilwaf.core.interceptor as i
+from evilwaf.core.models import header_pairs
+from evilwaf.core.pipeline import Forwarder
 
 RAW = (
     b"HTTP/1.1 200 OK\r\n"

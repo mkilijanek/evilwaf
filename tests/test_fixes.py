@@ -9,9 +9,9 @@ from unittest import mock
 from _deps import install_dependency_stubs
 install_dependency_stubs()
 
-from core.proxy_file import load_proxy_file
-import chemistry.origin_server_ip as origin_server_ip
-import core.interceptor as interceptor_mod
+from evilwaf.core.proxy_file import load_proxy_file
+import evilwaf.chemistry.origin_server_ip as origin_server_ip
+import evilwaf.core.interceptor as interceptor_mod
 
 
 class FixesTest(unittest.TestCase):

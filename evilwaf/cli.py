@@ -15,14 +15,14 @@ import requests
 import urllib3
 import urwid
 
-from core.interceptor import (
+from evilwaf.core.interceptor import (
     Interceptor,
     ProxyRecord,
     create_interceptor,
 )
-from core.proxy_file import load_proxy_file
-from core.waf_detector import WAFDetector
-from chemistry.origin_server_ip import (
+from evilwaf.core.proxy_file import load_proxy_file
+from evilwaf.core.waf_detector import WAFDetector
+from evilwaf.chemistry.origin_server_ip import (
     OriginServerIPHunter,
     ReconReport,
     OriginResult,

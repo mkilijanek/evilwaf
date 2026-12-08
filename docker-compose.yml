@@ -1,5 +1,5 @@
-# The image ENTRYPOINT already runs `python3 /app/evilwaf.py "$@"`, so every
-# `command` below is only the evilwaf.py arguments.
+# The image ENTRYPOINT already runs `python3 -m evilwaf.cli "$@"`, so every
+# `command` below is only the evilwaf.cli arguments.
 #
 # Set the authorized target before starting a proxy service:
 #   export EVILWAF_TARGET=https://example.com

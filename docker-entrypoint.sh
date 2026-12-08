@@ -2,7 +2,7 @@
 set -eu
 
 if [ "$#" -eq 0 ]; then
-  exec python3 /app/evilwaf.py -h
+  exec python3 -m evilwaf.cli -h
 fi
 
-exec python3 /app/evilwaf.py "$@"
+exec python3 -m evilwaf.cli "$@"

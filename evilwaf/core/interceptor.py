@@ -41,14 +41,14 @@ try:
 except Exception:  # pragma: no cover - optional dependency
     AIOQUIC_AVAILABLE = False  # pragma: no cover
 
-from chemistry.tcp_options import TCPOptionsManipulator
-from chemistry.tls_rotator import TLSFingerprinter
-from chemistry.tor_rotator import TorRotator
-from chemistry.proxy_rotator import ProxyRotator
-from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
-from core.authority import AuthorityError, format_authority, parse_authority
-from core.destination_policy import DestinationPolicy
-from core.models import (
+from evilwaf.chemistry.tcp_options import TCPOptionsManipulator
+from evilwaf.chemistry.tls_rotator import TLSFingerprinter
+from evilwaf.chemistry.tor_rotator import TorRotator
+from evilwaf.chemistry.proxy_rotator import ProxyRotator
+from evilwaf.core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
+from evilwaf.core.authority import AuthorityError, format_authority, parse_authority
+from evilwaf.core.destination_policy import DestinationPolicy
+from evilwaf.core.models import (
     AdvisorDecision,
     AmbiguousFraming,
     InterceptedRequest,
@@ -62,8 +62,8 @@ from core.models import (
     header_pairs,
     response_framing,
 )
-from core.pipeline import Forwarder, Magic, ResponseAdvisor
-from core.record_store import RecordStore
+from evilwaf.core.pipeline import Forwarder, Magic, ResponseAdvisor
+from evilwaf.core.record_store import RecordStore
 
 __all__ = [
     "AdvisorDecision",

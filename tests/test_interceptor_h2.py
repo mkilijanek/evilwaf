@@ -7,7 +7,7 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i
+import evilwaf.core.interceptor as i
 
 
 class _InlineThread:
@@ -128,7 +128,7 @@ class InterceptorH2Test(unittest.TestCase):
             record_sink=sink,
         )
 
-        with mock.patch("core.interceptor.h2", fake_h2, create=True):
+        with mock.patch("evilwaf.core.interceptor.h2", fake_h2, create=True):
             with mock.patch.object(i, "H2_AVAILABLE", True):
                 with mock.patch.object(i.threading, "Thread", _InlineThread):
                     with mock.patch.object(handler, "_make_client_h2", return_value=client_ep):
@@ -311,7 +311,7 @@ class InterceptorH2Test(unittest.TestCase):
             record_sink=mock.Mock(),
         )
 
-        with mock.patch("core.interceptor.h2", fake_h2, create=True):
+        with mock.patch("evilwaf.core.interceptor.h2", fake_h2, create=True):
             with mock.patch.object(i, "H2_AVAILABLE", True):
                 with mock.patch.object(i.threading, "Thread", _InlineThread):
                     with mock.patch.object(handler, "_make_client_h2", return_value=client_ep):

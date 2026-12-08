@@ -3,9 +3,9 @@ import os
 import tempfile
 import unittest
 
-from core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
-from core.record_store import RecordStore
-from core.redaction import REDACTED, RedactionPolicy
+from evilwaf.core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
+from evilwaf.core.record_store import RecordStore
+from evilwaf.core.redaction import REDACTED, RedactionPolicy
 
 
 def make_record():

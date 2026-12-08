@@ -11,8 +11,8 @@ Use this project only on systems where you have explicit, written permission to 
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.lock
-python3 evilwaf.py -t https://example.com --no-tui
-python3 evilwaf.py -t https://example.com --no-tui --record-limit 5000
+python3 -m evilwaf.cli -t https://example.com --no-tui
+python3 -m evilwaf.cli -t https://example.com --no-tui --record-limit 5000
 ```
 
 ## Core Features
@@ -27,7 +27,7 @@ python3 evilwaf.py -t https://example.com --no-tui --record-limit 5000
 EvilWAF can be driven by an MCP client (Claude Code, etc.) over stdio:
 
 ```bash
-EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m core.mcp_server
+EVILWAF_MCP_ALLOWED_TARGETS=app.example.com python3 -m evilwaf.core.mcp_server
 ```
 
 Every traffic-generating tool is restricted to an explicit target allowlist and
@@ -36,10 +36,10 @@ anything. See [docs/MCP_SERVER.md](docs/MCP_SERVER.md) for the tool reference,
 scope syntax and client registration.
 
 ## Project Layout
-- `evilwaf.py` - CLI entrypoint and app wiring
-- `core/` - interception engine, protocol handling, WAF detector
-- `core/mcp_server.py` - MCP (stdio) interface; `core/mcp_scope.py` - authorization scope
-- `chemistry/` - rotation and origin-recon modules
+- `evilwaf/cli.py` - CLI entrypoint and app wiring
+- `evilwaf/core/` - interception engine, protocol handling, WAF detector
+- `evilwaf/core/mcp_server.py` - MCP (stdio) interface; `evilwaf/core/mcp_scope.py` - authorization scope
+- `evilwaf/chemistry/` - rotation and origin-recon modules
 - `tests/` - `unittest` suite
 - `.github/workflows/` - CI, CodeQL, release automation
 

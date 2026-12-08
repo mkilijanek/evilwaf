@@ -20,21 +20,21 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-from core.managed_storage import ManagedStorage  # noqa: E402
-from core.mcp_scope import SCOPE_ENV_VAR, TargetScope  # noqa: E402
-from core.models import (  # noqa: E402
+from evilwaf.core.managed_storage import ManagedStorage  # noqa: E402
+from evilwaf.core.mcp_scope import SCOPE_ENV_VAR, TargetScope  # noqa: E402
+from evilwaf.core.models import (  # noqa: E402
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
 )
-import core.mcp_server as ms  # noqa: E402
+import evilwaf.core.mcp_server as ms  # noqa: E402
 
 IN_SCOPE = "target.test"
 OUT_OF_SCOPE = "https://not-authorized.example/"
 
 
 class FakeInterceptor:
-    """Stands in for core.interceptor.Interceptor over the MCP tool surface."""
+    """Stands in for evilwaf.core.interceptor.Interceptor over the MCP tool surface."""
 
     def __init__(self, **kwargs):
         self.kwargs = kwargs
@@ -539,7 +539,7 @@ class ProxyToolTest(unittest.TestCase):
 
     def test_real_interceptor_factory_is_used_by_default(self):
         server = ms.EvilWAFMCPServer(scope=TargetScope([IN_SCOPE]))
-        with mock.patch("core.interceptor.create_interceptor") as factory:
+        with mock.patch("evilwaf.core.interceptor.create_interceptor") as factory:
             factory.return_value = FakeInterceptor(
                 listen_host="127.0.0.1", listen_port=1
             )
@@ -674,7 +674,7 @@ class OriginToolTest(unittest.TestCase):
         )
 
         with (
-            mock.patch("chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls),
+            mock.patch("evilwaf.chemistry.origin_server_ip.OriginServerIPHunter", hunter_cls),
             mock.patch("asyncio.run", return_value=report),
         ):
             is_error, payload = call_tool(
@@ -721,7 +721,7 @@ class OriginToolTest(unittest.TestCase):
             verified_ips=[],
         )
         with (
-            mock.patch("chemistry.origin_server_ip.OriginServerIPHunter"),
+            mock.patch("evilwaf.chemistry.origin_server_ip.OriginServerIPHunter"),
             mock.patch("asyncio.run", return_value=report),
         ):
             _, payload = call_tool(server, "origin_hunt", {"target": IN_SCOPE})
@@ -750,14 +750,14 @@ class RotationToolTest(unittest.TestCase):
         server, _ = make_server()
         with (
             mock.patch(
-                "chemistry.tor_rotator.TorRotator", side_effect=RuntimeError("no tor")
+                "evilwaf.chemistry.tor_rotator.TorRotator", side_effect=RuntimeError("no tor")
             ),
             mock.patch(
-                "chemistry.tcp_options.TCPOptionsManipulator",
+                "evilwaf.chemistry.tcp_options.TCPOptionsManipulator",
                 side_effect=RuntimeError("no scapy"),
             ),
             mock.patch(
-                "chemistry.tls_rotator.TLSFingerprinter",
+                "evilwaf.chemistry.tls_rotator.TLSFingerprinter",
                 side_effect=RuntimeError("no tls"),
             ),
         ):
@@ -779,7 +779,7 @@ class RotationToolTest(unittest.TestCase):
         fake = mock.Mock()
         fake.rotate_circuit.return_value = True
         fake.get_stats.return_value = {"rotations": 1}
-        with mock.patch("chemistry.tor_rotator.TorRotator", return_value=fake):
+        with mock.patch("evilwaf.chemistry.tor_rotator.TorRotator", return_value=fake):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tor"})
         self.assertTrue(payload["rotated"])
         self.assertEqual(payload["stats"], {"rotations": 1})
@@ -789,7 +789,7 @@ class RotationToolTest(unittest.TestCase):
         fake = mock.Mock()
         fake.rotate_and_verify.return_value = (True, "198.51.100.7")
         fake.get_stats.return_value = {}
-        with mock.patch("chemistry.tor_rotator.TorRotator", return_value=fake):
+        with mock.patch("evilwaf.chemistry.tor_rotator.TorRotator", return_value=fake):
             _, payload = call_tool(
                 server, "rotation_rotate", {"layer": "tor", "verify": True}
             )
@@ -802,7 +802,7 @@ class RotationToolTest(unittest.TestCase):
         fake.rotate.return_value = {"name": "chrome"}
         fake.get_profile.return_value = {"name": "firefox"}
         with mock.patch(
-            "chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
+            "evilwaf.chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
         ):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
             self.assertEqual(payload["profile"], {"name": "chrome"})
@@ -816,7 +816,7 @@ class RotationToolTest(unittest.TestCase):
         fake = mock.Mock()
         fake.rotate.return_value = None
         with mock.patch(
-            "chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
+            "evilwaf.chemistry.tcp_options.TCPOptionsManipulator", return_value=fake
         ):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tcp"})
         self.assertEqual(payload["profile"], {})
@@ -826,7 +826,7 @@ class RotationToolTest(unittest.TestCase):
         fake = mock.Mock()
         fake.rotate.return_value = (object(), "chrome_120")
         fake.get_session.return_value = object()
-        with mock.patch("chemistry.tls_rotator.TLSFingerprinter", return_value=fake):
+        with mock.patch("evilwaf.chemistry.tls_rotator.TLSFingerprinter", return_value=fake):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tls"})
             self.assertEqual(payload["profile"], "chrome_120")
             _, payload = call_tool(
@@ -2227,7 +2227,7 @@ class RequestSendIntegrationTest(unittest.TestCase):
         cls.origin.server_close()
 
     def _server(self):
-        from core.interceptor import Interceptor
+        from evilwaf.core.interceptor import Interceptor
 
         server = ms.EvilWAFMCPServer(
             scope=TargetScope(["127.0.0.1"]), interceptor_factory=Interceptor
@@ -2304,7 +2304,7 @@ class RequestSendIntegrationTest(unittest.TestCase):
         self.assertTrue(payload["record"]["passed"])
 
     def test_an_unreachable_origin_reports_a_transport_error(self):
-        from core.interceptor import Interceptor
+        from evilwaf.core.interceptor import Interceptor
 
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

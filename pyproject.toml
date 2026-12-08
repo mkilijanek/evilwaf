@@ -27,25 +27,21 @@ classifiers = [
 dynamic = ["dependencies"]
 
 [project.scripts]
-evilwaf = "evilwaf:main"
-evilwaf-mcp = "core.mcp_server:main"
+evilwaf = "evilwaf.cli:main"
+evilwaf-mcp = "evilwaf.core.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/mkilijanek/evilwaf"
 Issues = "https://github.com/mkilijanek/evilwaf/issues"
 
-[tool.setuptools]
-# evilwaf.py is a top-level module, not a package.
-py-modules = ["evilwaf"]
-
 [tool.setuptools.dynamic]
 dependencies = { file = ["requirements.in"] }
 
 [tool.setuptools.packages.find]
-include = ["core*", "chemistry*"]
+include = ["evilwaf*"]
 exclude = ["tests*", "benchmarks*", "docs*", "scripts*"]
 
 [tool.setuptools.package-data]
-# chemistry/origin_server_ip.py reads these at import time via _load_lines and
+# origin_server_ip.py reads these at import time via _load_lines and
 # _load_json, so an install without them fails on import, not at first use.
-chemistry = ["data/*.txt", "data/*.json"]
+"evilwaf.chemistry" = ["data/*.txt", "data/*.json"]

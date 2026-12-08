@@ -13,7 +13,7 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-import core.mcp_server as ms  # noqa: E402
+import evilwaf.core.mcp_server as ms  # noqa: E402
 from test_mcp_server import IN_SCOPE, call_tool, make_server  # noqa: E402
 
 
@@ -158,8 +158,8 @@ class HuntLifecycleTest(unittest.TestCase):
         import json
         import urllib.request
 
-        import core.mcp_http as mh
-        from core.mcp_scope import TargetScope
+        import evilwaf.core.mcp_http as mh
+        from evilwaf.core.mcp_scope import TargetScope
 
         server, _ = mh.build_http_server(
             "127.0.0.1", 0, TargetScope([IN_SCOPE]), token="tok"

@@ -15,9 +15,9 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-import core.record_store as rs  # noqa: E402
-from core.models import InterceptedRequest, InterceptedResponse, ProxyRecord  # noqa: E402
-from core.redaction import RedactionPolicy  # noqa: E402
+import evilwaf.core.record_store as rs  # noqa: E402
+from evilwaf.core.models import InterceptedRequest, InterceptedResponse, ProxyRecord  # noqa: E402
+from evilwaf.core.redaction import RedactionPolicy  # noqa: E402
 
 
 def rec(i=0, body=b""):

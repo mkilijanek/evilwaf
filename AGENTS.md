@@ -1,21 +1,21 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-- `evilwaf.py`: main CLI entrypoint and TUI orchestration.
-- `core/`: proxy engine and protocol handling (`interceptor.py`, `waf_detector.py`, `proxy_file.py`).
-- `chemistry/`: traffic mutation and recon modules (`tor_rotator.py`, `tls_rotator.py`, `tcp_options.py`, `origin_server_ip.py`).
-- `chemistry/data/`: static datasets and source lists used by recon scanners.
+- `evilwaf/cli.py`: main CLI entrypoint and TUI orchestration.
+- `evilwaf/core/`: proxy engine and protocol handling (`interceptor.py`, `waf_detector.py`, `proxy_file.py`).
+- `evilwaf/chemistry/`: traffic mutation and recon modules (`tor_rotator.py`, `tls_rotator.py`, `tcp_options.py`, `origin_server_ip.py`).
+- `evilwaf/chemistry/data/`: static datasets and source lists used by recon scanners.
 - `media/`: screenshots and project images.
 - `tests/`: unit tests (`test_*.py`).
 
-Keep new logic in `core/` or `chemistry/` modules, and keep `evilwaf.py` focused on argument parsing and app wiring.
+Keep new logic in `evilwaf/core/` or `evilwaf/chemistry/` modules, and keep `evilwaf/cli.py` focused on argument parsing and app wiring.
 
 ## Build, Test, and Development Commands
 - `python3 -m venv .venv && source .venv/bin/activate`: create and activate a virtual environment.
 - `pip install -r requirements.lock`: install pinned runtime dependencies.
-- `python3 evilwaf.py -t https://example.com --no-tui`: run in headless mode.
+- `python3 -m evilwaf.cli -t https://example.com --no-tui`: run in headless mode.
 - `python3 -m unittest discover -s tests -v`: run unit tests.
-- `python3 -m py_compile evilwaf.py core/*.py chemistry/*.py`: quick syntax validation.
+- `python3 -m py_compile evilwaf/cli.py evilwaf/core/*.py evilwaf/chemistry/*.py`: quick syntax validation.
 
 ## Local Environment Rules
 - Use the repository virtualenv for all Python commands: `source .venv/bin/activate`.

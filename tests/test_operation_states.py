@@ -10,7 +10,7 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-from core.models import (  # noqa: E402
+from evilwaf.core.models import (  # noqa: E402
     InterceptedRequest,
     InterceptedResponse,
     OP_FAILED,
@@ -20,7 +20,7 @@ from core.models import (  # noqa: E402
     operation_states,
     verified_operations,
 )
-from core.record_store import RecordStore  # noqa: E402
+from evilwaf.core.record_store import RecordStore  # noqa: E402
 
 MAGIC = {
     "tcp": {"profile": "chrome"},
@@ -81,7 +81,7 @@ class OperationStatesTest(unittest.TestCase):
 class InterceptorTelemetryTest(unittest.TestCase):
     def _dispatch(self, magic_state, resp):
         import test_interceptor_targeted as tit
-        import core.interceptor as i
+        import evilwaf.core.interceptor as i
 
         inter = i.Interceptor.__new__(i.Interceptor)
         inter._host = "127.0.0.1"

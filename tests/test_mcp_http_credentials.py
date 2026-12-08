@@ -14,8 +14,8 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.mcp_http as mh
-from core.mcp_scope import TargetScope
+import evilwaf.core.mcp_http as mh
+from evilwaf.core.mcp_scope import TargetScope
 
 
 class _Err:

@@ -6,10 +6,10 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import chemistry.proxy_rotator as p
-import chemistry.tcp_options as t
-import chemistry.tls_rotator as tls
-import chemistry.tor_rotator as tor
+import evilwaf.chemistry.proxy_rotator as p
+import evilwaf.chemistry.tcp_options as t
+import evilwaf.chemistry.tls_rotator as tls
+import evilwaf.chemistry.tor_rotator as tor
 
 
 class ChemistryModulesTest(unittest.TestCase):

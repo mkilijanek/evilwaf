@@ -1,9 +1,9 @@
 import unittest
 from unittest import mock
 
-import core.interceptor as i
-from core.authority import AuthorityError, format_authority, parse_authority
-from core.record_store import RecordStore
+import evilwaf.core.interceptor as i
+from evilwaf.core.authority import AuthorityError, format_authority, parse_authority
+from evilwaf.core.record_store import RecordStore
 
 import test_interceptor_targeted as tit
 

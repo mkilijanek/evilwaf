@@ -1,14 +1,14 @@
 import unittest
 from unittest import mock
 
-import core.interceptor as i
-from core.models import (
+import evilwaf.core.interceptor as i
+from evilwaf.core.models import (
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
     classify_outcome,
 )
-from core.record_store import RecordStore
+from evilwaf.core.record_store import RecordStore
 
 
 def resp(status, transport_error=None):

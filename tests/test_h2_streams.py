@@ -6,8 +6,8 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.h2_streams as hs
-import core.interceptor as i
+import evilwaf.core.h2_streams as hs
+import evilwaf.core.interceptor as i
 
 
 class StreamTableTest(unittest.TestCase):
@@ -142,7 +142,7 @@ class RelayStreamStateTest(unittest.TestCase):
             tables.append(table)
             return table
 
-        with mock.patch("core.interceptor.h2", fake, create=True), \
+        with mock.patch("evilwaf.core.interceptor.h2", fake, create=True), \
                 mock.patch.object(i, "H2_AVAILABLE", True), \
                 mock.patch.object(i.threading, "Thread", _Inline), \
                 mock.patch.object(i, "StreamTable", spy), \

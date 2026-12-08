@@ -10,10 +10,10 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.managed_storage as storage
-from core.managed_storage import ManagedStorage, StoragePolicyError
-from core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
-from core.record_store import RecordStore
+import evilwaf.core.managed_storage as storage
+from evilwaf.core.managed_storage import ManagedStorage, StoragePolicyError
+from evilwaf.core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
+from evilwaf.core.record_store import RecordStore
 
 
 class ManagedStorageTest(unittest.TestCase):
