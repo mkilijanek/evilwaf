@@ -10,6 +10,7 @@ from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
 from core.models import ProxyRecord
+from core.redaction import RedactionPolicy
 
 
 def _open_private(path: str, mode: str, truncate: bool = False):
@@ -28,7 +29,9 @@ class RecordStore:
         spool_max_bytes: int = 50 * 1024 * 1024,
         spool_max_record_bytes: int = 16 * 1024,
         spool_read_max_line_bytes: int = 64 * 1024,
+        redaction: Optional[RedactionPolicy] = None,
     ):
+        self.redaction = redaction if redaction is not None else RedactionPolicy.from_env()
         self.buffer: Deque[ProxyRecord] = deque(maxlen=max(1000, record_limit))
         self.buffer_lock = threading.Lock()
         self.metrics_lock = threading.Lock()
@@ -120,10 +123,13 @@ class RecordStore:
                 self.total_passed += 1
             if record.blocked:
                 self.total_blocked += 1
+        # Metrics above use the live record; everything stored (memory, spool,
+        # MCP output) is the redacted copy.
+        stored = self.redaction.record(record)
         with self.buffer_lock:
             if self.buffer.maxlen and len(self.buffer) >= self.buffer.maxlen:
                 self.spill_record(self.buffer[0])
-            self.buffer.append(record)
+            self.buffer.append(stored)
 
     def get_records(self) -> List[ProxyRecord]:
         with self.buffer_lock:
