@@ -1540,9 +1540,7 @@ class EvilWAFMCPServer:
             if run.thread is not None:
                 run.thread.join(max(0.0, deadline - time.monotonic()))
         alive = [
-            r.hunt_id
-            for r in running
-            if r.thread is not None and r.thread.is_alive()
+            r.hunt_id for r in running if r.thread is not None and r.thread.is_alive()
         ]
         return {"cancelled": len(running) - len(alive), "still_running": alive}
 
