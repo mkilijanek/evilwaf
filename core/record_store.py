@@ -36,6 +36,8 @@ class RecordStore:
         self.total_records = 0
         self.total_passed = 0
         self.total_blocked = 0
+        self.total_uncertain = 0
+        self.total_transport_errors = 0
 
         self.spool_path = spool_path
         self.spool_max_bytes = max(1024, spool_max_bytes)
@@ -62,6 +64,8 @@ class RecordStore:
             "technique": record.technique_applied,
             "is_https": record.request.is_https,
             "response_time": record.response.response_time,
+            "outcome": record.outcome,
+            "transport_error": record.response.transport_error,
         }
 
     def _rotate_spool_if_needed_unlocked(self):
@@ -120,6 +124,10 @@ class RecordStore:
                 self.total_passed += 1
             if record.blocked:
                 self.total_blocked += 1
+            if record.outcome == "uncertain":
+                self.total_uncertain += 1
+            elif record.outcome == "transport_error":
+                self.total_transport_errors += 1
         with self.buffer_lock:
             if self.buffer.maxlen and len(self.buffer) >= self.buffer.maxlen:
                 self.spill_record(self.buffer[0])
@@ -173,6 +181,8 @@ class RecordStore:
             total = self.total_records
             passed = self.total_passed
             blocked = self.total_blocked
+            uncertain = self.total_uncertain
+            transport_errors = self.total_transport_errors
         with self.buffer_lock:
             in_memory = len(self.buffer)
             memory_cap = self.buffer.maxlen or 0
@@ -185,6 +195,8 @@ class RecordStore:
             "total_records": total,
             "passed_records": passed,
             "blocked_records": blocked,
+            "uncertain_records": uncertain,
+            "transport_error_records": transport_errors,
             "pass_rate": (passed / total) if total else 0.0,
             "block_rate": (blocked / total) if total else 0.0,
             "records_per_second": (total / uptime),

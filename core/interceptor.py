@@ -51,6 +51,8 @@ from core.models import (
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
+    WAF_BLOCK_STATUSES,
+    classify_outcome,
     header_pairs,
 )
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
@@ -866,6 +868,7 @@ class H2SessionHandler:
                                 technique_applied="h2,tcp_fp",
                                 passed=200 <= status < 400,
                                 blocked=self.is_waf_block(status),
+                                outcome=classify_outcome(resp),
                                 intercepted_https=True,
                                 decryption_successful=True,
                             )
@@ -999,6 +1002,7 @@ class H2SessionHandler:
                 technique_applied=",".join(techs),
                 passed=200 <= resp.status_code < 400,
                 blocked=self.is_waf_block(resp.status_code),
+                outcome=classify_outcome(resp),
                 intercepted_https=True,
                 decryption_successful=True,
             )
@@ -1128,7 +1132,7 @@ class Interceptor:
     def set_on_record(self, cb: Callable): self._callbacks["record"] = cb
 
     def _is_waf_block(self, code: int) -> bool:
-        return code in {403, 406, 407, 409, 418, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526}
+        return code in WAF_BLOCK_STATUSES
 
     def _create_upstream_connection(self, host: str, port: int, timeout: int = 15) -> socket.socket:
         if self._policy is not None:
@@ -1181,6 +1185,7 @@ class Interceptor:
         except Exception as e:
             resp.status_code = 502
             resp.status_text = "Bad Gateway"
+            resp.transport_error = type(e).__name__
             resp.body = f"Proxy Error: {e}".encode()
             resp.response_time = time.time() - start
         finally:
@@ -1316,6 +1321,7 @@ class Interceptor:
                         technique_applied="tcp_fp,tls_fp",
                         passed=200 <= resp.status_code < 400,
                         blocked=interceptor_ref._is_waf_block(resp.status_code),
+                        outcome=classify_outcome(resp),
                     )
                     interceptor_ref._append_record(record)
                     if interceptor_ref._callbacks["record"]:
