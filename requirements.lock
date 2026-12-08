@@ -82,7 +82,7 @@ soupsieve==4.1.4
     # via beautifulsoup4
 stem==1.8.2
     # via -r requirements.in
-tls-client==1.0.1
+tls-client==2.0.0
     # via -r requirements.in
 typing-extensions==4.16.0
     # via

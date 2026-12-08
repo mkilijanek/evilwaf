@@ -15,5 +15,5 @@ python-whois>=0.9.4
 beautifulsoup4>=4.15.0
 lxml>=6.2.1
 python-dateutil>=2.9.0
-tls-client>=1.0.1,<2
+tls-client>=2,<3
 scapy>=2.7.0
