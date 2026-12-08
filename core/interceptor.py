@@ -45,6 +45,7 @@ from chemistry.tls_rotator import TLSFingerprinter
 from chemistry.tor_rotator import TorRotator
 from chemistry.proxy_rotator import ProxyRotator
 from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
+from core.destination_policy import DestinationPolicy
 from core.models import (
     AdvisorDecision,
     InterceptedRequest,
@@ -612,10 +613,12 @@ class TLSContextFactory:
 class MITMHandshaker:
     """we use override_ip to force tool to pass body direct to server ip not through web """
     def __init__(self, ca: CertificateAuthority, override_ip: Optional[str] = None,
-                 proxy_rotator: Optional[ProxyRotator] = None):
+                 proxy_rotator: Optional[ProxyRotator] = None,
+                 destination_policy: Optional[DestinationPolicy] = None):
         self.ca          = ca
         self.override_ip = override_ip
         self._proxy_rotator = proxy_rotator
+        self._policy = destination_policy
 
     def perform(self, client_sock: socket.socket, hostname: str, port: int) -> Dict[str, Any]:
         result: Dict[str, Any] = {
@@ -634,8 +637,13 @@ class MITMHandshaker:
             client_tls = server_ctx.wrap_socket(client_sock, server_side=True)
 
             connect_host = self.override_ip if self.override_ip else hostname
+            if self._policy is not None:
+                self._policy.check(hostname, port, resolve=False)
+                self._policy.check(connect_host, port, resolve=not self._proxy_rotator)
             if self._proxy_rotator:
                 server_raw = self._proxy_rotator.create_connection(connect_host, port, timeout=15)
+            elif self._policy is not None:
+                server_raw = self._policy.create_connection(connect_host, port, 15)
             else:
                 server_raw = socket.create_connection((connect_host, port), timeout=15)
                 server_raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1047,6 +1055,8 @@ class ThreadedHTTPServer(ThreadingMixIn, HTTPServer):
 
 
 class Interceptor:
+    _policy: Optional[DestinationPolicy] = None
+
     def __init__(
         self,
         listen_host: str = "127.0.0.1",
@@ -1061,7 +1071,9 @@ class Interceptor:
         record_limit: int = 20000,
         record_spool_path: Optional[str] = None,
         record_spool_max_bytes: int = 50 * 1024 * 1024,
+        destination_policy: Optional[DestinationPolicy] = None,
     ):
+        self._policy = destination_policy
         self._host = listen_host
         self._port = listen_port
         self._override_ip = override_ip
@@ -1081,6 +1093,7 @@ class Interceptor:
             self.ca,
             override_ip=self._override_ip,
             proxy_rotator=self._proxy_rotator,
+            destination_policy=destination_policy,
         )
         self._forwarder = Forwarder()
 
@@ -1118,6 +1131,11 @@ class Interceptor:
         return code in {403, 406, 407, 409, 418, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526}
 
     def _create_upstream_connection(self, host: str, port: int, timeout: int = 15) -> socket.socket:
+        if self._policy is not None:
+            if self._proxy_rotator:
+                self._policy.check(host, port, resolve=False)
+            else:
+                return self._policy.create_connection(host, port, timeout)
         if self._proxy_rotator:
             return self._proxy_rotator.create_connection(host, port, timeout)
         sock = socket.create_connection((host, port), timeout=timeout)
@@ -1446,6 +1464,7 @@ def create_interceptor(
     record_limit: int = 20000,
     record_spool_path: Optional[str] = None,
     record_spool_max_bytes: int = 50 * 1024 * 1024,
+    destination_policy: Optional[DestinationPolicy] = None,
 ) -> Interceptor:
     return Interceptor(
         listen_host=listen_host,
@@ -1460,5 +1479,6 @@ def create_interceptor(
         record_limit=record_limit,
         record_spool_path=record_spool_path,
         record_spool_max_bytes=record_spool_max_bytes,
-    )    
+        destination_policy=destination_policy,
+    )
     
