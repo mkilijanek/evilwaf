@@ -83,9 +83,8 @@ class BoundedExecutor(ThreadPoolExecutor):
                 BoundedExecutor._abandoned += self._active
         self.shutdown(wait=False, cancel_futures=True)
 
-    def __exit__(self, *exc: Any) -> bool:
+    def __exit__(self, *exc: Any) -> None:
         self.abort()
-        return False
 
     @classmethod
     def abandoned_workers(cls) -> int:
