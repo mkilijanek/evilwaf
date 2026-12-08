@@ -20,6 +20,7 @@ def rotator_identifiers():
     fp = TLSFingerprinter()
     names = set(fp.identifiers)
     names.update(p["client_identifier"] for p in fp.custom_profiles)
+    names.update(fp.TCP_PAIRING.values())
     return names
 
 
@@ -60,16 +61,26 @@ class StartupIdentifierValidation(unittest.TestCase):
             TLSFingerprinter()
 
     def test_unknown_identifier_fails_at_startup_with_names(self):
-        supported = sorted(rotator_identifiers() - {"chrome_116", "safari_17_0"})
+        supported = sorted(rotator_identifiers() - {"chrome_124", "safari_16_0"})
         with mock.patch.object(
             tls_rotator.tls_client, "settings", fake_settings(supported), create=True
         ):
             with self.assertRaises(TLSIdentifierError) as ctx:
                 TLSFingerprinter()
         message = str(ctx.exception)
-        self.assertIn("chrome_116", message)
-        self.assertIn("safari_17_0", message)
-        self.assertNotIn("firefox_121", message)
+        self.assertIn("chrome_124", message)
+        self.assertIn("safari_16_0", message)
+        self.assertNotIn("firefox_123", message)
+
+    def test_tcp_pairing_identifiers_are_checked(self):
+        fp = TLSFingerprinter()
+        supported = set(rotator_identifiers()) - {"firefox_148"}
+        with mock.patch.object(
+            tls_rotator.tls_client, "settings", fake_settings(sorted(supported)), create=True
+        ):
+            with self.assertRaises(TLSIdentifierError) as ctx:
+                fp.validate_identifiers()
+        self.assertIn("firefox_148", str(ctx.exception))
 
     def test_custom_profile_identifiers_are_checked(self):
         fp = TLSFingerprinter()

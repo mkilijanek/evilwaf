@@ -1,7 +1,7 @@
 import random
 import tls_client
 from dataclasses import dataclass, field
-from typing import Optional, Tuple, Dict, List
+from typing import ClassVar, Optional, Tuple, Dict, List
 
 class TLSIdentifierError(ValueError):
     """Raised at startup when the rotator names a client_identifier the installed
@@ -29,14 +29,14 @@ class TLSFingerprinter:
     identifiers: List[str] = field(default_factory=lambda: [
         "chrome_120",
         "chrome_117",
-        "chrome_116",
-        "firefox_121",
+        "chrome_124",
+        "chrome_131",
+        "chrome_133",
+        "firefox_123",
         "firefox_120",
         "firefox_117",
-        "safari_17_0",
-        "safari_16_5",
-        "edge_120",
-        "edge_117",
+        "safari_ios_17_0",
+        "safari_16_0",
         "opera_90",
         "opera_89",
     ])
@@ -64,7 +64,7 @@ class TLSFingerprinter:
         },
         {
             "name": "firefox_linux",
-            "client_identifier": "firefox_121",
+            "client_identifier": "firefox_123",
             "random_tls_extension_order": False,
             "force_http1": False,
             "alpn_protocols": [
@@ -84,7 +84,7 @@ class TLSFingerprinter:
         },
         {
             "name": "safari_ios",
-            "client_identifier": "safari_17_0",
+            "client_identifier": "safari_ios_18_5",
             "random_tls_extension_order": False,
             "force_http1": False,
             "alpn_protocols": [
@@ -106,7 +106,7 @@ class TLSFingerprinter:
         },
         {
             "name": "edge_windows",
-            "client_identifier": "edge_120",
+            "client_identifier": "chrome_146",
             "random_tls_extension_order": True,
             "force_http1": False,
             "alpn_protocols": [
@@ -129,9 +129,24 @@ class TLSFingerprinter:
     def __post_init__(self) -> None:
         self.validate_identifiers()
 
+    # TCP profile name -> tls-client identifier. 2.x has no Edge identifiers
+    # (Edge shares Chromium's TLS) and no desktop Safari newer than 16.0.
+    TCP_PAIRING: ClassVar[Dict[str, str]] = {
+        "chrome": "chrome_150",
+        "firefox": "firefox_148",
+        "safari": "safari_16_0",
+        "edge": "chrome_150",
+        "windows11": "chrome_150",
+        "macos": "safari_16_0",
+        "linux": "firefox_148",
+        "android": "chrome_146",
+        "ios": "safari_ios_18_5",
+    }
+
     def required_identifiers(self) -> List[str]:
         names = list(self.identifiers)
         names.extend(p["client_identifier"] for p in self.custom_profiles)
+        names.extend(self.TCP_PAIRING.values())
         return sorted(set(names))
 
     def validate_identifiers(self) -> None:
@@ -202,17 +217,7 @@ class TLSFingerprinter:
         return session, match["name"]
 
     def paired_with_tcp(self, tcp_profile_name: str) -> Tuple[tls_client.Session, str]:
-        mapping = {
-            "chrome": "chrome_120",
-            "firefox": "firefox_121",
-            "safari": "safari_17_0",
-            "edge": "edge_120",
-            "windows11": "edge_120",
-            "macos": "safari_17_0",
-            "linux": "firefox_121",
-            "android": "chrome_120",
-            "ios": "safari_17_0",
-        }
+        mapping = self.TCP_PAIRING
         identifier = mapping.get(tcp_profile_name)
         if not identifier:
             return self.rotate()

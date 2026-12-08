@@ -59,7 +59,7 @@ class ChemistryModulesTest(unittest.TestCase):
         self.assertEqual(custom, "chrome_android")
 
         _, mapped = f.paired_with_tcp("windows11")
-        self.assertEqual(mapped, "edge_120")
+        self.assertEqual(mapped, "chrome_150")
         _, fallback = f.paired_with_tcp("unknown-profile")
         self.assertTrue(fallback)
 
