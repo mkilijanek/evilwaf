@@ -5,6 +5,8 @@ import dataclasses
 import gzip
 import json
 import os
+import queue
+import shutil
 import threading
 import time
 from collections import deque
@@ -16,6 +18,11 @@ from core.redaction import RedactionPolicy
 
 CAPTURE_BODY_LIMIT = 1024 * 1024
 CAPTURE_TOTAL_BYTES = 256 * 1024 * 1024
+# Evicted records wait here for the disk writer. Bounded so a slow disk costs
+# dropped (and counted) spool entries, never unbounded memory or a stalled hunt.
+SPOOL_QUEUE_SIZE = 1000
+SPOOL_FLUSH_TIMEOUT = 5.0
+_STOP = object()
 
 
 def _record_bytes(record: ProxyRecord) -> int:
@@ -45,6 +52,7 @@ class RecordStore:
         redaction: Optional[RedactionPolicy] = None,
         capture_body_limit: int = CAPTURE_BODY_LIMIT,
         capture_total_bytes: int = CAPTURE_TOTAL_BYTES,
+        spool_queue_size: int = SPOOL_QUEUE_SIZE,
     ):
         self.redaction = redaction if redaction is not None else RedactionPolicy.from_env()
         self.capture_body_limit = max(0, capture_body_limit)
@@ -68,11 +76,56 @@ class RecordStore:
         self.spool_read_max_line_bytes = max(1024, spool_read_max_line_bytes)
         self.spool_lock = threading.Lock()
         self.spool_fp = None
+        self.spool_write_errors = 0
+        self.spool_dropped = 0
+        self.spool_last_error = ""
+        self._spool_queue: "queue.Queue[Any]" = queue.Queue(max(1, spool_queue_size))
+        self._spool_thread: Optional[threading.Thread] = None
         if self.spool_path:
             spool_dir = os.path.dirname(self.spool_path)
             if spool_dir:
                 os.makedirs(spool_dir, exist_ok=True)
             self.spool_fp = _open_private(self.spool_path, "a")
+            self._spool_thread = threading.Thread(
+                target=self._spool_worker, name="evilwaf-spool", daemon=True
+            )
+            self._spool_thread.start()
+
+    # ------------------------------------------------------------ spool I/O
+    def _spool_worker(self) -> None:
+        """The only thread that touches the spool file on the append path."""
+        while True:
+            item = self._spool_queue.get()
+            try:
+                if item is _STOP:
+                    return
+                self.spill_record(item)
+            finally:
+                self._spool_queue.task_done()
+
+    def _enqueue_spill(self, record: ProxyRecord) -> None:
+        if not self.spool_fp:
+            return
+        try:
+            self._spool_queue.put_nowait(record)
+        except queue.Full:
+            with self.metrics_lock:
+                self.spool_dropped += 1
+
+    def _note_spool_error(self, exc: BaseException) -> None:
+        with self.metrics_lock:
+            self.spool_write_errors += 1
+            self.spool_dropped += 1
+            self.spool_last_error = type(exc).__name__
+
+    def flush_spool(self, timeout: float = SPOOL_FLUSH_TIMEOUT) -> bool:
+        """Wait for queued spill writes; False if the deadline passed first."""
+        deadline = time.monotonic() + timeout
+        while self._spool_queue.unfinished_tasks:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.005)
+        return True
 
     @staticmethod
     def serialize_record(record: ProxyRecord) -> Dict[str, Any]:
@@ -107,17 +160,22 @@ class RecordStore:
         self.spool_fp.close()
         rotated = f"{self.spool_path}.1"
         gz_path = f"{rotated}.gz"
-        with contextlib.suppress(OSError):
-            os.remove(gz_path)
-        with contextlib.suppress(OSError):
-            os.remove(rotated)
-        os.replace(self.spool_path, rotated)
-        with open(rotated, "rb") as src, _open_private(
-            gz_path, "wb", truncate=True
-        ) as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6) as dst:
-            dst.write(src.read())
-        with contextlib.suppress(OSError):
-            os.remove(rotated)
+        try:
+            with contextlib.suppress(OSError):
+                os.remove(gz_path)
+            with contextlib.suppress(OSError):
+                os.remove(rotated)
+            os.replace(self.spool_path, rotated)
+            with open(rotated, "rb") as src, _open_private(
+                gz_path, "wb", truncate=True
+            ) as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6) as dst:
+                # Stream in chunks: the file can be tens of MiB.
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            with contextlib.suppress(OSError):
+                os.remove(rotated)
+        except OSError as exc:
+            self._note_spool_error(exc)
+        # Whatever happened above, writing must be able to continue.
         self.spool_fp = _open_private(self.spool_path, "a")
 
     def spill_record(self, record: ProxyRecord):
@@ -139,10 +197,14 @@ class RecordStore:
                 },
                 separators=(",", ":"),
             )
-        with self.spool_lock:
-            self._rotate_spool_if_needed_unlocked()
-            self.spool_fp.write(payload + "\n")
-            self.spool_fp.flush()
+        try:
+            with self.spool_lock:
+                self._rotate_spool_if_needed_unlocked()
+                self.spool_fp.write(payload + "\n")
+                self.spool_fp.flush()
+        except (OSError, ValueError, AttributeError) as exc:
+            # ValueError/AttributeError: the file was closed under us.
+            self._note_spool_error(exc)
 
     def append(self, record: ProxyRecord):
         with self.metrics_lock:
@@ -159,21 +221,25 @@ class RecordStore:
         # MCP output) is the redacted, size-bounded copy.
         stored, was_truncated = self._bound_bodies(self.redaction.record(record))
         size = _record_bytes(stored)
+        evicted: List[ProxyRecord] = []
         with self.buffer_lock:
             if was_truncated:
                 self.truncated_records += 1
             if self.buffer.maxlen and len(self.buffer) >= self.buffer.maxlen:
                 oldest = self.buffer.popleft()
                 self._buffer_bytes -= _record_bytes(oldest)
-                self.spill_record(oldest)
+                evicted.append(oldest)
             # Global byte budget: a record count cap alone does not bound memory.
             while self.buffer and self._buffer_bytes + size > self.capture_total_bytes:
                 oldest = self.buffer.popleft()
                 self._buffer_bytes -= _record_bytes(oldest)
                 self.budget_evicted += 1
-                self.spill_record(oldest)
+                evicted.append(oldest)
             self.buffer.append(stored)
             self._buffer_bytes += size
+        # Disk work happens off the buffer lock, on the writer thread.
+        for oldest in evicted:
+            self._enqueue_spill(oldest)
 
     def _bound_bodies(self, record: ProxyRecord) -> "tuple[ProxyRecord, bool]":
         """Cap retained bodies; mark what was cut so truncation is reported."""
@@ -197,38 +263,38 @@ class RecordStore:
             self.buffer.clear()
             self._buffer_bytes = 0
 
+    def _read_lines(self, path: str, tail: "Deque[Dict[str, Any]]") -> None:
+        """Feed ``tail`` from one spool file with bounded per-line memory."""
+        opener = gzip.open if path.endswith(".gz") else open
+        cap = self.spool_read_max_line_bytes
+        with opener(path, "rb") as f:
+            while True:
+                line = f.readline(cap + 1)
+                if not line:
+                    return
+                if len(line) > cap and not line.endswith(b"\n"):
+                    # Oversize: discard the rest of the line without keeping it.
+                    while line and not line.endswith(b"\n"):
+                        line = f.readline(cap)
+                    continue
+                line = line.strip()
+                if not line:
+                    continue
+                with contextlib.suppress(Exception):
+                    tail.append(json.loads(line.decode("utf-8", errors="ignore")))
+
     def get_spooled_records(self, limit: int = 200) -> List[Dict[str, Any]]:
         if not self.spool_path:
             return []
-        entries: List[Dict[str, Any]] = []
-        paths = [f"{self.spool_path}.1.gz", self.spool_path]
-        for path in paths:
+        self.flush_spool()
+        # Only the newest ``limit`` entries are ever held, not the whole spool.
+        tail: "Deque[Dict[str, Any]]" = deque(maxlen=max(1, limit))
+        for path in (f"{self.spool_path}.1.gz", self.spool_path):
             if not os.path.exists(path):
                 continue
-            try:
-                if path.endswith(".gz"):
-                    with gzip.open(path, "rt", encoding="utf-8", errors="ignore") as f:
-                        for ln in f:
-                            ln = ln.strip()
-                            if not ln:
-                                continue
-                            if len(ln.encode("utf-8")) > self.spool_read_max_line_bytes:
-                                continue
-                            with contextlib.suppress(Exception):
-                                entries.append(json.loads(ln))
-                else:
-                    with open(path, "rt", encoding="utf-8", errors="ignore") as f:
-                        for ln in f:
-                            ln = ln.strip()
-                            if not ln:
-                                continue
-                            if len(ln.encode("utf-8")) > self.spool_read_max_line_bytes:
-                                continue
-                            with contextlib.suppress(Exception):
-                                entries.append(json.loads(ln))
-            except Exception:
-                continue
-        return entries[-max(1, limit):]
+            with contextlib.suppress(Exception):
+                self._read_lines(path, tail)
+        return list(tail)
 
     def get_metrics(self) -> Dict[str, Any]:
         now = time.time()
@@ -244,7 +310,11 @@ class RecordStore:
             memory_cap = self.buffer.maxlen or 0
             buffer_bytes = self._buffer_bytes
             truncated = self.truncated_records
-            evicted = self.budget_evicted
+            budget_evicted = self.budget_evicted
+        with self.metrics_lock:
+            spool_errors = self.spool_write_errors
+            spool_dropped = self.spool_dropped
+            spool_last = self.spool_last_error
         spool_size = 0
         if self.spool_path and os.path.exists(self.spool_path):
             with contextlib.suppress(OSError):
@@ -264,12 +334,22 @@ class RecordStore:
             "in_memory_bytes": buffer_bytes,
             "in_memory_byte_budget": self.capture_total_bytes,
             "truncated_records": truncated,
-            "budget_evicted_records": evicted,
+            "budget_evicted_records": budget_evicted,
+            "spool_write_errors": spool_errors,
+            "spool_dropped_records": spool_dropped,
+            "spool_last_error": spool_last,
+            "spool_queue_depth": self._spool_queue.qsize(),
             "spool_file": self.spool_path,
             "spool_size_bytes": spool_size,
         }
 
     def close(self):
+        if self._spool_thread is not None:
+            self.flush_spool()
+            with contextlib.suppress(queue.Full):
+                self._spool_queue.put(_STOP, timeout=1.0)
+            self._spool_thread.join(timeout=5.0)
+            self._spool_thread = None
         if self.spool_fp:
             with self.spool_lock:
                 self.spool_fp.close()

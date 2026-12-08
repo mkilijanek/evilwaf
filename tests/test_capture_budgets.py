@@ -129,6 +129,7 @@ class RecordBudgetTest(unittest.TestCase):
             store = RecordStore(spool_path=spool, capture_total_bytes=1024)
             for n in range(6):
                 store.append(rec(b"x" * 400, path=f"/p{n}"))
+            store.flush_spool()  # spill is asynchronous
             lines = [json.loads(l) for l in open(spool)]
             self.assertTrue(lines)
             self.assertEqual(lines[0]["path"], "/p0")
