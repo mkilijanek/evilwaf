@@ -53,6 +53,7 @@ from core.models import (
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
+    REQUEST_ID_HEADER,
     header_pairs,
     response_framing,
 )
@@ -536,7 +537,7 @@ class H1Parser:
     def build_request(cls, req: InterceptedRequest) -> bytes:
         path = req.path or "/"
         drop = {"proxy-connection", "proxy-authorization", "transfer-encoding",
-                "host", "connection"}
+                "host", "connection", REQUEST_ID_HEADER}
         if req.body:
             drop.add("content-length")
         pairs = [(k, v) for k, v in header_pairs(req.raw_headers, req.headers)
