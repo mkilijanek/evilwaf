@@ -102,7 +102,9 @@ class RecordBudgetTest(unittest.TestCase):
         store = RecordStore()
         r = rec(b"ok", b"fine")
         store.append(r)
-        self.assertIs(store.get_records()[0], r)
+        out = store.get_records()[0]
+        self.assertEqual((out.request.body, out.response.body), (b"ok", b"fine"))
+        self.assertFalse(out.request.body_truncated or out.response.body_truncated)
         self.assertEqual(store.get_metrics()["truncated_records"], 0)
 
     def test_global_byte_budget_evicts_oldest_and_counts(self):

@@ -11,6 +11,7 @@ from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
 from core.models import REQUEST_ID_HEADER, ProxyRecord
+from core.redaction import RedactionPolicy
 
 
 CAPTURE_BODY_LIMIT = 1024 * 1024
@@ -41,9 +42,11 @@ class RecordStore:
         spool_max_bytes: int = 50 * 1024 * 1024,
         spool_max_record_bytes: int = 16 * 1024,
         spool_read_max_line_bytes: int = 64 * 1024,
+        redaction: Optional[RedactionPolicy] = None,
         capture_body_limit: int = CAPTURE_BODY_LIMIT,
         capture_total_bytes: int = CAPTURE_TOTAL_BYTES,
     ):
+        self.redaction = redaction if redaction is not None else RedactionPolicy.from_env()
         self.capture_body_limit = max(0, capture_body_limit)
         self.capture_total_bytes = max(1024, capture_total_bytes)
         self._buffer_bytes = 0
@@ -143,7 +146,9 @@ class RecordStore:
                 self.total_passed += 1
             if record.blocked:
                 self.total_blocked += 1
-        stored, was_truncated = self._bound_bodies(record)
+        # Metrics above use the live record; everything stored (memory, spool,
+        # MCP output) is the redacted, size-bounded copy.
+        stored, was_truncated = self._bound_bodies(self.redaction.record(record))
         size = _record_bytes(stored)
         with self.buffer_lock:
             if was_truncated:
