@@ -102,6 +102,15 @@ class _Endpoint:
     def _flush(self):
         return None
 
+    def acknowledge(self, sid, n):
+        return None
+
+    def end_stream(self, sid):
+        return None
+
+    def reset_stream(self, sid, error_code=0):
+        return None
+
     def close(self):
         return None
 
@@ -151,7 +160,7 @@ class RelayStreamStateTest(unittest.TestCase):
         client, server = [], []
         for sid in range(1, 2 * n, 2):
             client.append([c["RequestReceived"](sid, req), c["StreamEnded"](sid)])
-            server.append([c["ResponseReceived"](sid, {":status": "200"}),
+            server.append([c["ResponseReceived"](sid, [(":status", "200")]),
                            c["StreamEnded"](sid)])
         client.append([c["ConnectionTerminated"]()])
         server.append([c["ConnectionTerminated"]()])
@@ -171,7 +180,7 @@ class RelayStreamStateTest(unittest.TestCase):
             [c["ConnectionTerminated"]()],
         ]
         server = [
-            [c["ResponseReceived"](3, {":status": "200"}), c["StreamReset"](3)],
+            [c["ResponseReceived"](3, [(":status", "200")]), c["StreamReset"](3)],
             [c["ConnectionTerminated"]()],
         ]
         out, tables, sink = self.run_relay(client, server, fake)
@@ -182,7 +191,7 @@ class RelayStreamStateTest(unittest.TestCase):
     def test_unmatched_response_end_does_not_record_or_leak(self):
         fake, c = fake_h2()
         client = [[c["ConnectionTerminated"]()]]
-        server = [[c["ResponseReceived"](5, {":status": "200"}),
+        server = [[c["ResponseReceived"](5, [(":status", "200")]),
                    c["StreamEnded"](5)], [c["ConnectionTerminated"]()]]
         out, tables, sink = self.run_relay(client, server, fake)
         self.assertEqual(out, [])

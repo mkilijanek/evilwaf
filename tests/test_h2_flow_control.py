@@ -1,0 +1,397 @@
+"""FUNC-001: HTTP/2 forwarding honours negotiated flow control and fails loudly.
+
+These use the real ``h2`` library over local socket pairs: no mocks of the
+protocol, so a fixed-size-chunk regression shows up as lost or stalled bodies.
+"""
+
+import hashlib
+import os
+import socket
+import sys
+import threading
+import time
+import unittest
+from collections import defaultdict
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(__file__))
+from _deps import install_dependency_stubs  # noqa: E402
+
+install_dependency_stubs()
+
+import core.interceptor as i  # noqa: E402
+
+try:
+    import h2.events as h2e
+
+    HAVE_H2 = True
+except Exception:  # pragma: no cover
+    HAVE_H2 = False
+
+REQ = [
+    (":method", "POST"),
+    (":path", "/up"),
+    (":scheme", "https"),
+    (":authority", "example.com"),
+]
+
+
+def blob(n, seed=0):
+    out = bytearray()
+    block = hashlib.sha256(bytes([seed])).digest()
+    while len(out) < n:
+        block = hashlib.sha256(block).digest()
+        out += block
+    return bytes(out[:n])
+
+
+class Peer:
+    """An h2 endpoint on one end of a socket, with its own reader thread."""
+
+    def __init__(self, sock, is_server, respond=None, ack=True):
+        self.c = i.H2Connection(sock, is_server=is_server, hostname="x")
+        self.c.initiate()
+        self.respond = respond
+        self.ack = ack
+        self.bodies = defaultdict(bytearray)
+        self.headers = {}
+        self.ended = set()
+        self.reset = set()
+        self.stop = False
+        self.t = threading.Thread(target=self._loop, daemon=True)
+        self.t.start()
+
+    def _loop(self):
+        while not self.stop and not self.c.closed:
+            for ev in self.c.recv_events(timeout=5):
+                if isinstance(ev, (h2e.RequestReceived, h2e.ResponseReceived)):
+                    self.headers[ev.stream_id] = dict(ev.headers)
+                elif isinstance(ev, h2e.DataReceived):
+                    self.bodies[ev.stream_id] += ev.data
+                    if self.ack:
+                        self.c.acknowledge(ev.stream_id, ev.flow_controlled_length)
+                elif isinstance(ev, h2e.StreamEnded):
+                    self.ended.add(ev.stream_id)
+                    if self.respond:
+                        threading.Thread(
+                            target=self.respond, args=(self, ev.stream_id), daemon=True
+                        ).start()
+                elif isinstance(ev, h2e.StreamReset):
+                    self.reset.add(ev.stream_id)
+
+    def wait(self, pred, timeout=20):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            if pred():
+                return True
+            time.sleep(0.01)
+        return False
+
+    def close(self):
+        self.stop = True
+        try:
+            self.c.sock.shutdown(socket.SHUT_RDWR)  # wake a blocked recv
+        except OSError:
+            pass
+        self.t.join(2)
+
+
+def echo_digest(size):
+    def respond(peer, sid):
+        data = bytes(peer.bodies[sid])
+        body = blob(size, seed=7) if size else hashlib.sha256(data).hexdigest().encode()
+        peer.c.send_headers(sid, [(":status", "200"), ("x-sum", hashlib.sha256(data).hexdigest())])
+        peer.c.send_data(sid, body, end_stream=True)
+
+    return respond
+
+
+@unittest.skipUnless(HAVE_H2, "h2 not installed")
+class SendDataWindowTest(unittest.TestCase):
+    def pair(self, ack=True):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        server = Peer(a, True, ack=ack)
+        client = i.H2Connection(b, is_server=False, hostname="x")
+        client.initiate()
+        stop = threading.Event()
+
+        def reader():
+            while not stop.is_set() and not client.closed:
+                client.recv_events(timeout=5)
+
+        threading.Thread(target=reader, daemon=True).start()
+        self.addCleanup(stop.set)
+        self.addCleanup(server.close)
+        return client, server
+
+    def test_a_body_larger_than_the_window_arrives_intact(self):
+        client, server = self.pair()
+        body = blob(1024 * 1024)  # 16x the default 65535-byte window
+        client.send_headers(1, REQ)
+        client.send_data(1, body, end_stream=True)
+        self.assertTrue(server.wait(lambda: 1 in server.ended))
+        self.assertEqual(bytes(server.bodies[1]), body)
+
+    def test_concurrent_streams_all_complete_without_corruption(self):
+        client, server = self.pair()
+        bodies = {sid: blob(300_000, seed=sid) for sid in (1, 3, 5, 7)}
+        errors = []
+
+        def push(sid):
+            try:
+                client.send_headers(sid, REQ)
+                client.send_data(sid, bodies[sid], end_stream=True)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=push, args=(s,)) for s in bodies]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(errors, [])
+        self.assertTrue(server.wait(lambda: server.ended >= set(bodies)))
+        for sid, body in bodies.items():
+            self.assertEqual(bytes(server.bodies[sid]), body)
+
+    def test_frames_never_exceed_the_peer_frame_size(self):
+        client, _ = self.pair()
+        sizes = []
+        real = client.conn.send_data
+
+        def spy(sid, data, end_stream=False):
+            sizes.append(len(data))
+            return real(sid, data, end_stream=end_stream)
+
+        client.conn.send_data = spy
+        client.send_headers(1, REQ)
+        client.send_data(1, blob(200_000), end_stream=True)
+        self.assertLessEqual(max(sizes), client.conn.max_outbound_frame_size)
+
+    def test_a_peer_that_never_opens_its_window_is_an_explicit_error(self):
+        client, _ = self.pair(ack=False)  # never returns window credit
+        client.send_headers(1, REQ)
+        started = time.monotonic()
+        with self.assertRaises(i.H2FlowControlError) as ctx:
+            client.send_data(1, blob(500_000), end_stream=True, timeout=0.5)
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("window", str(ctx.exception))
+
+    def test_a_closed_connection_is_an_explicit_error(self):
+        client, server = self.pair(ack=False)
+        client.send_headers(1, REQ)
+        errors = []
+
+        def push():
+            try:
+                client.send_data(1, blob(500_000), end_stream=True, timeout=10)
+            except i.H2FlowControlError as exc:
+                errors.append(str(exc))
+
+        t = threading.Thread(target=push)
+        t.start()
+        time.sleep(0.3)
+        server.c.sock.close()  # peer disappears mid-body
+        t.join(10)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(client.closed)
+
+    def test_an_empty_body_still_ends_the_stream(self):
+        client, server = self.pair()
+        client.send_headers(1, REQ)
+        client.send_data(1, b"", end_stream=True)
+        self.assertTrue(server.wait(lambda: 1 in server.ended))
+        self.assertEqual(bytes(server.bodies[1]), b"")
+
+    def test_acknowledge_returns_credit_so_the_sender_continues(self):
+        client, server = self.pair()
+        client.send_headers(1, REQ)
+        client.send_data(1, blob(70_000), end_stream=True)  # > one window
+        self.assertTrue(server.wait(lambda: 1 in server.ended))
+        self.assertEqual(len(server.bodies[1]), 70_000)
+
+    def test_recv_distinguishes_timeout_from_close(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        conn = i.H2Connection(b, is_server=False, hostname="x")
+        self.assertEqual(conn.recv_events(timeout=0.05), [])
+        self.assertFalse(conn.closed)
+        a.close()
+        self.assertEqual(conn.recv_events(timeout=1), [])
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.error, "PeerClosed")
+        b.close()
+        self.assertEqual(conn.recv_events(timeout=0.05), [])
+        self.assertTrue(conn.closed)
+
+    def test_a_protocol_level_ssl_error_closes_the_connection(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=False, hostname="x")
+        a.sendall(b"junk")
+        with mock.patch.object(
+            conn.conn, "receive_data", side_effect=i.ssl.SSLError("bad record")
+        ):
+            self.assertEqual(conn.recv_events(timeout=2), [])
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.error, "SSLError")
+
+    def test_a_reader_does_not_wait_behind_a_writer(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=False, hostname="x")
+        conn._send_lock.acquire()  # a writer is mid-sendall
+        self.addCleanup(lambda: conn._send_lock.locked() and conn._send_lock.release())
+        started = time.monotonic()
+        conn._flush(wait=False)  # must return at once, leaving work to the writer
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertTrue(conn._dirty)
+
+    def test_flush_drains_everything_queued(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=False, hostname="x")
+        conn.initiate()
+        conn.conn.send_headers(1, REQ, end_stream=True)
+        conn.conn.send_headers(3, REQ, end_stream=True)
+        conn._flush()
+        self.assertEqual(conn.conn.data_to_send(65535), b"")
+
+
+@unittest.skipUnless(HAVE_H2, "h2 not installed")
+class RelayTest(unittest.TestCase):
+    """The real _handle_h2_to_h2 relay between two local h2 endpoints."""
+
+    def run_relay(self, respond, scenario):
+        c_app, c_proxy = socket.socketpair()
+        s_proxy, s_app = socket.socketpair()
+        socks = (c_app, c_proxy, s_proxy, s_app)
+        for s in socks:
+            self.addCleanup(s.close)
+        server = Peer(s_app, True, respond=respond)
+        client = Peer(c_app, False)
+        self.addCleanup(server.close)
+        self.addCleanup(client.close)
+
+        sunk = []
+        handler = i.H2SessionHandler(
+            client_tls=c_proxy,
+            server_tls=s_proxy,
+            host="example.com",
+            port=443,
+            server_alpn="h2",
+            callbacks={"record": None, "request": None, "response": None},
+            magic=mock.Mock(),
+            advisor=mock.Mock(),
+            is_waf_block=lambda _: False,
+            record_sink=sunk.append,
+        )
+        result = {}
+        t = threading.Thread(
+            target=lambda: result.setdefault("records", handler._handle_h2_to_h2()),
+            daemon=True,
+        )
+        t.start()
+        try:
+            scenario(client, server)
+        finally:
+            for s in (c_app, s_app):
+                s.close()
+            t.join(30)
+        self.assertFalse(t.is_alive(), "relay did not stop after both ends closed")
+        return client, server, sunk
+
+    def test_large_request_and_response_bodies_relay_intact(self):
+        up = blob(900_000, seed=1)
+        down_digest = {}
+
+        def scenario(client, server):
+            client.c.send_headers(1, REQ)
+            client.c.send_data(1, up, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.ended, 40))
+            down_digest["body"] = bytes(client.bodies[1])
+
+        client, server, sunk = self.run_relay(echo_digest(800_000), scenario)
+        self.assertEqual(bytes(server.bodies[1]), up)
+        self.assertEqual(down_digest["body"], blob(800_000, seed=7))
+        self.assertEqual(len(sunk), 1)
+        self.assertEqual(sunk[0].response.transport_error, "")
+        self.assertEqual(len(sunk[0].request.body), 900_000)
+        self.assertEqual(len(sunk[0].response.body), 800_000)
+
+    def test_concurrent_streams_relay_without_cross_talk(self):
+        sids = (1, 3, 5, 7)
+        ups = {s: blob(250_000, seed=s) for s in sids}
+
+        def scenario(client, server):
+            ts = []
+            for s in sids:
+                def push(s=s):
+                    client.c.send_headers(s, REQ)
+                    client.c.send_data(s, ups[s], end_stream=True)
+                ts.append(threading.Thread(target=push))
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(60)
+            self.assertTrue(client.wait(lambda: client.ended >= set(sids), 60))
+
+        client, server, sunk = self.run_relay(echo_digest(120_000), scenario)
+        for s in sids:
+            self.assertEqual(bytes(server.bodies[s]), ups[s])
+            self.assertEqual(bytes(client.bodies[s]), blob(120_000, seed=7))
+            self.assertEqual(
+                client.headers[s]["x-sum"], hashlib.sha256(ups[s]).hexdigest()
+            )
+        self.assertEqual(len(sunk), len(sids))
+        self.assertTrue(all(r.response.transport_error == "" for r in sunk))
+
+    def test_a_stalled_upstream_fails_the_stream_with_a_recorded_error(self):
+        # The upstream never reads, so its window never reopens.
+        c_app, c_proxy = socket.socketpair()
+        s_proxy, s_app = socket.socketpair()
+        for s in (c_app, c_proxy, s_proxy, s_app):
+            self.addCleanup(s.close)
+        stalled = Peer(s_app, True, ack=False)
+        client = Peer(c_app, False)
+        self.addCleanup(stalled.close)
+        self.addCleanup(client.close)
+        sunk = []
+        handler = i.H2SessionHandler(
+            client_tls=c_proxy,
+            server_tls=s_proxy,
+            host="example.com",
+            port=443,
+            server_alpn="h2",
+            callbacks={"record": None, "request": None, "response": None},
+            magic=mock.Mock(),
+            advisor=mock.Mock(),
+            is_waf_block=lambda _: False,
+            record_sink=sunk.append,
+        )
+        with mock.patch.object(i, "H2_FLOW_CONTROL_TIMEOUT", 0.5):
+            t = threading.Thread(target=handler._handle_h2_to_h2, daemon=True)
+            t.start()
+            client.c.send_headers(1, REQ)
+            try:
+                client.c.send_data(1, blob(400_000), end_stream=True, timeout=5)
+            except i.H2FlowControlError:
+                pass
+            self.assertTrue(client.wait(lambda: 1 in client.reset or sunk, 20))
+            c_app.close()
+            s_app.close()
+            t.join(30)
+        failed = [r for r in sunk if r.response.transport_error]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0].response.transport_error, "H2FlowControlError")
+        self.assertEqual(failed[0].response.status_code, 502)
+        self.assertEqual(failed[0].outcome, "transport_error")
+
+
+if __name__ == "__main__":
+    unittest.main()

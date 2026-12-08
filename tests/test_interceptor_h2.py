@@ -89,6 +89,15 @@ class InterceptorH2Test(unittest.TestCase):
             def _flush(self):
                 return None
 
+            def acknowledge(self, sid, n):
+                return None
+
+            def end_stream(self, sid):
+                return None
+
+            def reset_stream(self, sid, error_code=0):
+                return None
+
             def close(self):
                 return None
 
@@ -267,6 +276,15 @@ class InterceptorH2Test(unittest.TestCase):
 
             def _flush(self):
                 raise Exception("x")
+
+            def acknowledge(self, sid, n):
+                raise Exception("x")
+
+            def end_stream(self, sid):
+                raise Exception("x")
+
+            def reset_stream(self, sid, error_code=0):
+                return None
 
             def close(self):
                 return None

@@ -307,7 +307,26 @@ class CertificateAuthority:
             pass
 
 
+# How long a sender waits for the peer to open its flow-control window before
+# the stream is failed. A peer that never reads must cost an error, not a worker.
+H2_FLOW_CONTROL_TIMEOUT = 30.0
+
+
+class H2FlowControlError(Exception):
+    """A stream could not be forwarded: window never opened, or the peer closed."""
+
+
 class H2Connection:
+    """One side of an HTTP/2 connection, safe for a reader and several senders.
+
+    Locking: ``_cond`` guards protocol state and is held only for in-memory
+    work. ``_send_lock`` serialises socket writes. Neither is ever held while
+    waiting on the other side, and the reader never blocks behind a sender: if
+    a sender is mid-write, the reader leaves its queued bytes for that sender.
+    Holding one lock across ``sendall`` instead deadlocks two peers that both
+    send bulk data and stop reading while they do.
+    """
+
     def __init__(self, sock, is_server: bool, hostname: str = ""):
         self.sock = sock
         self.is_server = is_server
@@ -317,62 +336,148 @@ class H2Connection:
             header_encoding="utf-8",
         )
         self.conn = h2.connection.H2Connection(config=cfg)
-        self._lock = threading.Lock()
+        self._cond = threading.Condition(threading.RLock())
+        self._lock = self._cond
+        self._send_lock = threading.Lock()
+        self._dirty = False
+        self.closed = False
+        self.error = ""
 
     def initiate(self):
-        if not self.is_server:
+        with self._cond:
             self.conn.initiate_connection()
-            self._flush()
-        else:
-            self.conn.initiate_connection()
-            self._flush()
+        self._flush()
 
-    def _flush(self):
-        data = self.conn.data_to_send(65535)
-        if data:
-            self.sock.sendall(data)
+    def _flush(self, wait: bool = True):
+        """Write everything the protocol has queued.
+
+        ``wait=False`` (used by the reader) never blocks on another writer; the
+        active writer sees ``_dirty`` and picks the bytes up.
+        """
+        self._dirty = True
+        while self._dirty:
+            if not self._send_lock.acquire(blocking=wait):
+                return
+            try:
+                self._dirty = False
+                while True:
+                    with self._cond:
+                        data = self.conn.data_to_send(65535)
+                    if not data:
+                        break
+                    self.sock.sendall(data)
+            finally:
+                self._send_lock.release()
+
+    def _mark_closed(self, reason: str) -> None:
+        with self._cond:
+            self.closed = True
+            self.error = self.error or reason
+            self._cond.notify_all()
 
     def recv_events(self, timeout: float = 10.0) -> List:
-        self.sock.settimeout(timeout)
         try:
+            self.sock.settimeout(timeout)
             data = self.sock.recv(65535)
-            if not data:
-                return []
-            with self._lock:
+        except socket.timeout:
+            return []
+        except (ssl.SSLError, OSError) as exc:
+            self._mark_closed(type(exc).__name__)
+            return []
+        if not data:
+            self._mark_closed("PeerClosed")
+            return []
+        try:
+            with self._cond:
                 events = self.conn.receive_data(data)
-                self._flush()
+                # Window updates and resets change what a waiting sender may do.
+                self._cond.notify_all()
+            self._flush(wait=False)
             return events
-        except (socket.timeout, ssl.SSLError, OSError):
+        except (ssl.SSLError, OSError) as exc:
+            self._mark_closed(type(exc).__name__)
             return []
 
     def send_headers(self, stream_id: int, headers: list, end_stream: bool = False):
-        with self._lock:
+        with self._cond:
             self.conn.send_headers(stream_id, headers, end_stream=end_stream)
-            self._flush()
+        self._flush()
 
-    def send_data(self, stream_id: int, data: bytes, end_stream: bool = True):
-        with self._lock:
-            chunk = 16384
-            for i in range(0, len(data), chunk):
-                end = end_stream and (i + chunk >= len(data))
-                self.conn.send_data(stream_id, data[i:i + chunk], end_stream=end)
-            self._flush()
+    def send_data(
+        self,
+        stream_id: int,
+        data: bytes,
+        end_stream: bool = True,
+        timeout: Optional[float] = None,
+    ):
+        """Send ``data`` within the peer's negotiated flow-control windows.
+
+        Each frame is limited by the stream and connection windows and by the
+        peer's max frame size, never a fixed guess. When a window is empty this
+        waits for the reader thread to process a WINDOW_UPDATE, and raises
+        ``H2FlowControlError`` if that does not happen in time or the
+        connection ends, instead of dropping the rest of the body.
+        """
+        deadline = time.monotonic() + (
+            H2_FLOW_CONTROL_TIMEOUT if timeout is None else timeout
+        )
+        view = memoryview(data)
+        offset = 0
+        ended = False
+        while not ended:
+            sent = False
+            with self._cond:
+                if self.closed:
+                    raise H2FlowControlError(self.error or "connection closed")
+                remaining = len(data) - offset
+                window = self.conn.local_flow_control_window(stream_id)
+                size = min(remaining, window, self.conn.max_outbound_frame_size)
+                if size > 0 or remaining == 0:
+                    last = end_stream and offset + size >= len(data)
+                    self.conn.send_data(
+                        stream_id,
+                        bytes(view[offset : offset + size]),
+                        end_stream=last,
+                    )
+                    offset += size
+                    ended = offset >= len(data)
+                    sent = True
+                else:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise H2FlowControlError(
+                            f"flow-control window stayed closed for stream {stream_id}"
+                        )
+                    self._cond.wait(min(left, 0.5))
+            if sent:
+                self._flush()
+
+    def end_stream(self, stream_id: int):
+        with self._cond:
+            self.conn.end_stream(stream_id)
+        self._flush()
+
+    def acknowledge(self, stream_id: int, length: int):
+        """Return received bytes to the peer's window and send the update."""
+        with self._cond:
+            self.conn.acknowledge_received_data(length, stream_id)
+        self._flush(wait=False)
 
     def reset_stream(self, stream_id: int, error_code: int = 0):
-        with self._lock:
-            try:
+        try:
+            with self._cond:
                 self.conn.reset_stream(stream_id, error_code=error_code)
-                self._flush()
-            except Exception:
-                pass
+            self._flush()
+        except Exception:
+            pass
 
     def close(self):
-        with self._lock:
-            try:
+        try:
+            with self._cond:
                 self.conn.close_connection()
-                self._flush()
-            except Exception:
-                pass
+            self._flush()
+        except Exception:
+            pass
 
 
 MAX_HEADER_BYTES = 64 * 1024
@@ -778,6 +883,59 @@ class H2SessionHandler:
         response_store = StreamTable()
         reset_events = getattr(h2.events, "StreamReset", ())
 
+        def emit(req_info, resp_info, transport_error=""):
+            status = int(resp_info["headers"].get(":status", 0))
+            req = InterceptedRequest(
+                timestamp=time.time(),
+                method=req_info["headers"].get(":method", "GET"),
+                path=req_info["headers"].get(":path", "/"),
+                host=self.host,
+                port=self.port,
+                url=f"https://{self.host}:{self.port}{req_info['headers'].get(':path','/')}",
+                headers={k: v for k, v in req_info["headers"].items() if not k.startswith(":")},
+                body=req_info["body"],
+                is_https=True,
+                http_version="2",
+            )
+            resp = InterceptedResponse(
+                timestamp=time.time(),
+                status_code=status,
+                headers={k: v for k, v in resp_info["headers"].items() if not k.startswith(":")},
+                body=resp_info["body"],
+                is_https=True,
+                http_version="2",
+            )
+            resp.transport_error = transport_error
+            ops = operation_states("h2", observed=not transport_error)
+            record = ProxyRecord(
+                request=req,
+                response=resp,
+                operations=ops,
+                technique_applied=verified_operations(ops),
+                passed=200 <= status < 400,
+                blocked=self.is_waf_block(status),
+                outcome=classify_outcome(resp),
+                intercepted_https=True,
+                decryption_successful=True,
+            )
+            records.append(record)
+            self.record_sink(record)
+            if self.callbacks.get("record"):
+                self.callbacks["record"](record)
+
+        def fail_stream(sid, exc):
+            """A forwarding error ends that stream visibly, never silently."""
+            req_info = pending.pop(sid)
+            resp_info = response_store.pop(sid)
+            for conn in (client_h2, server_h2):
+                conn.reset_stream(sid, error_code=2)  # INTERNAL_ERROR
+            if req_info is not None:
+                emit(
+                    req_info,
+                    resp_info or {"headers": {":status": "502"}, "body": b""},
+                    type(exc).__name__,
+                )
+
         def pump_client():
             while True:
                 events = client_h2.recv_events(timeout=30)
@@ -793,30 +951,25 @@ class H2SessionHandler:
                                 [(k, v) for k, v in ev.headers],
                                 end_stream=ev.stream_ended is not None,
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            fail_stream(ev.stream_id, exc)
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
                         pending.append_body(sid, ev.data)
                         try:
-                            client_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
-                            client_h2._flush()
-                        except Exception:
-                            pass
-                        try:
-                            server_h2.send_data(ev.stream_id, ev.data, end_stream=False)
-                        except Exception:
-                            pass
+                            client_h2.acknowledge(sid, ev.flow_controlled_length)
+                            server_h2.send_data(sid, ev.data, end_stream=False)
+                        except Exception as exc:
+                            fail_stream(sid, exc)
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
                         pending.mark_done(sid)
                         try:
-                            server_h2.conn.end_stream(sid)
-                            server_h2._flush()
-                        except Exception:
-                            pass
+                            server_h2.end_stream(sid)
+                        except Exception as exc:
+                            fail_stream(sid, exc)
 
                     elif isinstance(ev, reset_events):
                         pending.pop(ev.stream_id)
@@ -843,69 +996,28 @@ class H2SessionHandler:
                                 [(k, v) for k, v in ev.headers],
                                 end_stream=ev.stream_ended is not None,
                             )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            fail_stream(sid, exc)
 
                     elif isinstance(ev, h2.events.DataReceived):
                         sid = ev.stream_id
                         response_store.append_body(sid, ev.data)
                         try:
-                            server_h2.conn.acknowledge_received_data(ev.flow_controlled_length, sid)
-                            server_h2._flush()
-                        except Exception:
-                            pass
-                        try:
+                            server_h2.acknowledge(sid, ev.flow_controlled_length)
                             client_h2.send_data(sid, ev.data, end_stream=False)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            fail_stream(sid, exc)
 
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
                         req_info = pending.pop(sid)
                         resp_info = response_store.pop(sid)
                         if req_info is not None and resp_info is not None:
-                            status = int(resp_info["headers"].get(":status", 0))
-                            req = InterceptedRequest(
-                                timestamp=time.time(),
-                                method=req_info["headers"].get(":method", "GET"),
-                                path=req_info["headers"].get(":path", "/"),
-                                host=self.host,
-                                port=self.port,
-                                url=f"https://{self.host}:{self.port}{req_info['headers'].get(':path','/')}",
-                                headers={k: v for k, v in req_info["headers"].items() if not k.startswith(":")},
-                                body=req_info["body"],
-                                is_https=True,
-                                http_version="2",
-                            )
-                            resp = InterceptedResponse(
-                                timestamp=time.time(),
-                                status_code=status,
-                                headers={k: v for k, v in resp_info["headers"].items() if not k.startswith(":")},
-                                body=resp_info["body"],
-                                is_https=True,
-                                http_version="2",
-                            )
-                            ops = operation_states("h2")
-                            record = ProxyRecord(
-                                request=req,
-                                response=resp,
-                                operations=ops,
-                                technique_applied=verified_operations(ops),
-                                passed=200 <= status < 400,
-                                blocked=self.is_waf_block(status),
-                                outcome=classify_outcome(resp),
-                                intercepted_https=True,
-                                decryption_successful=True,
-                            )
-                            records.append(record)
-                            self.record_sink(record)
-                            if self.callbacks.get("record"):
-                                self.callbacks["record"](record)
+                            emit(req_info, resp_info)
                         try:
-                            client_h2.conn.end_stream(sid)
-                            client_h2._flush()
-                        except Exception:
-                            pass
+                            client_h2.end_stream(sid)
+                        except Exception as exc:
+                            fail_stream(sid, exc)
 
                     elif isinstance(ev, reset_events):
                         pending.pop(ev.stream_id)
