@@ -48,10 +48,12 @@ from core.h2_streams import MAX_RETAINED_RECORDS, StreamTable
 from core.destination_policy import DestinationPolicy
 from core.models import (
     AdvisorDecision,
+    AmbiguousFraming,
     InterceptedRequest,
     InterceptedResponse,
     ProxyRecord,
     header_pairs,
+    response_framing,
 )
 from core.pipeline import Forwarder, Magic, ResponseAdvisor
 from core.record_store import RecordStore
@@ -551,20 +553,26 @@ class H1Parser:
         return b"\r\n".join(lines) + req.body
 
     @classmethod
-    def build_response(cls, resp: InterceptedResponse) -> bytes:
+    def build_response(cls, resp: InterceptedResponse, request_method: str = "GET") -> bytes:
+        """Serialize a response with exactly one correct length framing.
+
+        Raises :class:`AmbiguousFraming` for conflicting length headers.
+        """
+        headers, length, send_body = response_framing(
+            resp.status_code,
+            request_method,
+            resp.body,
+            header_pairs(resp.raw_headers, resp.headers),
+        )
         status_text = resp.status_text or "OK"
         lines = [f"HTTP/1.1 {resp.status_code} {status_text}".encode()]
-        skip = {"transfer-encoding", "connection", "keep-alive"}
-        if resp.body:
-            skip.add("content-length")
-        for k, v in header_pairs(resp.raw_headers, resp.headers):
-            if k.lower() not in skip:
-                lines.append(f"{k}: {v}".encode())
+        for k, v in headers:
+            lines.append(f"{k}: {v}".encode())
         lines.append(b"connection: close")
-        if resp.body:
-            lines.append(f"content-length: {len(resp.body)}".encode())
+        if length is not None:
+            lines.append(f"content-length: {length}".encode())
         lines += [b"", b""]
-        return b"\r\n".join(lines) + resp.body
+        return b"\r\n".join(lines) + (resp.body if send_body else b"")
 
 
 class TLSContextFactory:
@@ -981,7 +989,10 @@ class H2SessionHandler:
                 except Exception:
                     pass
 
-            out = H1Parser.build_response(resp)
+            try:
+                out = H1Parser.build_response(resp, req.method)
+            except AmbiguousFraming:
+                break
             try:
                 self.client_tls.sendall(out)
             except Exception:
