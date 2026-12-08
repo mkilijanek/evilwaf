@@ -119,6 +119,8 @@ class ProxySession:
 
 
 MAX_HUNTS = 4
+# How long close() waits, in total, for cancelled hunt threads to exit.
+HUNT_JOIN_TIMEOUT = 5.0
 
 # Requests a session may originate through request_send/request_replay.
 # A model composing requests in a loop should not be able to mount a flood
@@ -171,6 +173,9 @@ class HuntRun:
         "error",
         "limit",
         "progress",
+        "loop",
+        "task",
+        "cancelled",
     )
 
     def __init__(self, hunt_id: str, target: str, target_host: str, limit: int) -> None:
@@ -185,13 +190,34 @@ class HuntRun:
         self.report: Any = None
         self.error: Optional[str] = None
         self.progress: List[Dict[str, Any]] = []
+        self.loop: Any = None
+        self.task: Any = None
+        self.cancelled = False
+
+    def cancel(self) -> bool:
+        """Ask the hunt to stop. The hunt thread owns the loop; we only signal it.
+
+        False if the hunt already finished. Safe to call before the loop
+        exists: the worker checks ``cancelled`` as it starts.
+        """
+        if self.finished_at is not None:
+            return False
+        self.cancelled = True
+        loop, task = self.loop, self.task
+        if loop is not None and task is not None:
+            try:
+                loop.call_soon_threadsafe(task.cancel)
+            except RuntimeError:
+                # The loop closed between the check and the call: it is ending.
+                pass
+        return True
 
     @property
     def state(self) -> str:
         if self.error is not None:
             return "failed"
         if self.finished_at is not None:
-            return "complete"
+            return "cancelled" if self.cancelled and self.report is None else "complete"
         return "running"
 
 
@@ -1493,7 +1519,32 @@ class EvilWAFMCPServer:
         Without this, a client disconnecting leaves listeners bound for the
         lifetime of the process.
         """
-        return self._tool_proxy_stop({"all": True})
+        result = self._tool_proxy_stop({"all": True})
+        result["hunts"] = self._stop_hunts()
+        return result
+
+    def _stop_hunts(self, timeout: float = HUNT_JOIN_TIMEOUT) -> Dict[str, Any]:
+        """Cancel every running hunt and wait, within one budget, for its thread.
+
+        Ownership: this server starts hunt threads, so it ends them. A thread
+        that outlives the budget (a call blocked inside a scanner's own socket
+        timeout) is reported rather than hidden; threads are daemons, so they
+        cannot keep the process alive.
+        """
+        with self._lock:
+            running = [r for r in self._hunts.values() if r.state == "running"]
+        for run in running:
+            run.cancel()
+        deadline = time.monotonic() + timeout
+        for run in running:
+            if run.thread is not None:
+                run.thread.join(max(0.0, deadline - time.monotonic()))
+        alive = [
+            r.hunt_id
+            for r in running
+            if r.thread is not None and r.thread.is_alive()
+        ]
+        return {"cancelled": len(running) - len(alive), "still_running": alive}
 
     @staticmethod
     def _summarize_record(record: Any) -> Dict[str, Any]:
@@ -1954,9 +2005,18 @@ class EvilWAFMCPServer:
 
         run.hunter = self._make_hunter(host, args, progress_callback=on_progress)
 
+        async def main() -> Any:
+            run.loop = asyncio.get_running_loop()
+            run.task = asyncio.current_task()
+            if run.cancelled:  # close() raced the start
+                raise asyncio.CancelledError()
+            return await run.hunter.hunt()
+
         def worker() -> None:
             try:
-                run.report = asyncio.run(run.hunter.hunt())
+                run.report = asyncio.run(main())
+            except asyncio.CancelledError:
+                run.cancelled = True
             except Exception as exc:  # pragma: no cover - defensive
                 run.error = _internal_error(exc, "origin hunt")["error_type"]
             finally:
@@ -2006,7 +2066,7 @@ class EvilWAFMCPServer:
             run.target_host,
             report,
             run.limit,
-            partial=run.state == "running",
+            partial=run.state in ("running", "cancelled"),
         )
         payload.update(
             {
