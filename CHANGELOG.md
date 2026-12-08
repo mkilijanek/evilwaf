@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Spool I/O is bounded and off the record buffer lock (FUNC-010, #120). Evicted records go through a bounded queue to one writer thread (`SPOOL_QUEUE_SIZE`); rotation streams the gzip copy instead of reading the whole file; `get_spooled_records` keeps only the newest `limit` entries and reads lines with a hard cap. New metrics: `spool_write_errors`, `spool_dropped_records`, `spool_last_error`, `spool_queue_depth`. Spill is now asynchronous: call `RecordStore.flush_spool()` before reading the file directly (`get_spooled_records` does it for you).
 - MCP HTTP transport now has explicit single-owner semantics (SEC-007, #105): `initialize` issues an `Mcp-Session-Id` that every later request must present, a second client is refused with `409`, `DELETE` ends only the owner's session, and an idle owner is evicted after 30 minutes. Clients that skip `initialize` or drop the header now get `400`.
 
 ### Added
