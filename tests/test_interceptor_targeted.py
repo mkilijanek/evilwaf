@@ -154,7 +154,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             def recv(self, _):
                 return self.parts.pop(0) if self.parts else b""
 
-        self.assertEqual(i.H1Parser._read_chunked(SockTooBig(), b""), b"")
+        with self.assertRaises(i.MessageTooLarge):
+            i.H1Parser._read_chunked(SockTooBig(), b"")
 
     def test_h1parser_more_read_message_branches(self):
         raw = b"GET / HTTP/1.1\r\nContent-Length: 5\r\n\r\n12"
@@ -183,8 +184,8 @@ class InterceptorTargetedTest(unittest.TestCase):
                 self.calls += 1
                 return b"x" * 140000 if self.calls == 1 else b""
 
-        h, _ = i.H1Parser.read_message(SockLong())
-        self.assertTrue(h)
+        with self.assertRaises(i.MessageTooLarge):
+            i.H1Parser.read_message(SockLong())
 
         class SockCLBreak:
             def __init__(self):

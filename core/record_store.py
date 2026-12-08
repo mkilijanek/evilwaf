@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import gzip
 import json
 import os
@@ -10,6 +11,18 @@ from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
 from core.models import ProxyRecord
+
+
+CAPTURE_BODY_LIMIT = 1024 * 1024
+CAPTURE_TOTAL_BYTES = 256 * 1024 * 1024
+
+
+def _record_bytes(record: ProxyRecord) -> int:
+    """Approximate memory a retained record costs: bodies, headers, URL."""
+    req, resp = record.request, record.response
+    headers = sum(len(k) + len(v) for k, v in req.headers.items())
+    headers += sum(len(k) + len(v) for k, v in resp.headers.items())
+    return len(req.body) + len(resp.body) + headers + len(req.url) + len(req.path)
 
 
 def _open_private(path: str, mode: str, truncate: bool = False):
@@ -28,7 +41,14 @@ class RecordStore:
         spool_max_bytes: int = 50 * 1024 * 1024,
         spool_max_record_bytes: int = 16 * 1024,
         spool_read_max_line_bytes: int = 64 * 1024,
+        capture_body_limit: int = CAPTURE_BODY_LIMIT,
+        capture_total_bytes: int = CAPTURE_TOTAL_BYTES,
     ):
+        self.capture_body_limit = max(0, capture_body_limit)
+        self.capture_total_bytes = max(1024, capture_total_bytes)
+        self._buffer_bytes = 0
+        self.truncated_records = 0
+        self.budget_evicted = 0
         self.buffer: Deque[ProxyRecord] = deque(maxlen=max(1000, record_limit))
         self.buffer_lock = threading.Lock()
         self.metrics_lock = threading.Lock()
@@ -62,6 +82,8 @@ class RecordStore:
             "technique": record.technique_applied,
             "is_https": record.request.is_https,
             "response_time": record.response.response_time,
+            "request_body_truncated": record.request.body_truncated,
+            "response_body_truncated": record.response.body_truncated,
         }
 
     def _rotate_spool_if_needed_unlocked(self):
@@ -120,10 +142,36 @@ class RecordStore:
                 self.total_passed += 1
             if record.blocked:
                 self.total_blocked += 1
+        stored, was_truncated = self._bound_bodies(record)
+        size = _record_bytes(stored)
         with self.buffer_lock:
+            if was_truncated:
+                self.truncated_records += 1
             if self.buffer.maxlen and len(self.buffer) >= self.buffer.maxlen:
-                self.spill_record(self.buffer[0])
-            self.buffer.append(record)
+                oldest = self.buffer.popleft()
+                self._buffer_bytes -= _record_bytes(oldest)
+                self.spill_record(oldest)
+            # Global byte budget: a record count cap alone does not bound memory.
+            while self.buffer and self._buffer_bytes + size > self.capture_total_bytes:
+                oldest = self.buffer.popleft()
+                self._buffer_bytes -= _record_bytes(oldest)
+                self.budget_evicted += 1
+                self.spill_record(oldest)
+            self.buffer.append(stored)
+            self._buffer_bytes += size
+
+    def _bound_bodies(self, record: ProxyRecord) -> "tuple[ProxyRecord, bool]":
+        """Cap retained bodies; mark what was cut so truncation is reported."""
+        limit = self.capture_body_limit
+        req, resp = record.request, record.response
+        cut_req, cut_resp = len(req.body) > limit, len(resp.body) > limit
+        if not (cut_req or cut_resp):
+            return record, False
+        if cut_req:
+            req = dataclasses.replace(req, body=req.body[:limit], body_truncated=True)
+        if cut_resp:
+            resp = dataclasses.replace(resp, body=resp.body[:limit], body_truncated=True)
+        return dataclasses.replace(record, request=req, response=resp), True
 
     def get_records(self) -> List[ProxyRecord]:
         with self.buffer_lock:
@@ -132,6 +180,7 @@ class RecordStore:
     def clear(self):
         with self.buffer_lock:
             self.buffer.clear()
+            self._buffer_bytes = 0
 
     def get_spooled_records(self, limit: int = 200) -> List[Dict[str, Any]]:
         if not self.spool_path:
@@ -176,6 +225,9 @@ class RecordStore:
         with self.buffer_lock:
             in_memory = len(self.buffer)
             memory_cap = self.buffer.maxlen or 0
+            buffer_bytes = self._buffer_bytes
+            truncated = self.truncated_records
+            evicted = self.budget_evicted
         spool_size = 0
         if self.spool_path and os.path.exists(self.spool_path):
             with contextlib.suppress(OSError):
@@ -190,6 +242,10 @@ class RecordStore:
             "records_per_second": (total / uptime),
             "in_memory_records": in_memory,
             "in_memory_capacity": memory_cap,
+            "in_memory_bytes": buffer_bytes,
+            "in_memory_byte_budget": self.capture_total_bytes,
+            "truncated_records": truncated,
+            "budget_evicted_records": evicted,
             "spool_file": self.spool_path,
             "spool_size_bytes": spool_size,
         }
