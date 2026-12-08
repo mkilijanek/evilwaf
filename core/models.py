@@ -43,11 +43,8 @@ class InterceptedResponse:
     tls_version: Optional[str] = None
     http_version: str = "1.1"
     raw_headers: List[Tuple[str, str]] = field(default_factory=list)
-<<<<<<< HEAD
     transport_error: Optional[str] = None
-=======
     body_truncated: bool = False
->>>>>>> origin/main
 
 
 def header_pairs(
