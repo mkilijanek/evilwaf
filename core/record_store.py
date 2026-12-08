@@ -9,7 +9,7 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
-from core.models import ProxyRecord
+from core.models import REQUEST_ID_HEADER, ProxyRecord
 
 
 def _open_private(path: str, mode: str, truncate: bool = False):
@@ -66,6 +66,7 @@ class RecordStore:
             "response_time": record.response.response_time,
             "outcome": record.outcome,
             "transport_error": record.response.transport_error,
+            "request_id": record.request.headers.get(REQUEST_ID_HEADER),
         }
 
     def _rotate_spool_if_needed_unlocked(self):

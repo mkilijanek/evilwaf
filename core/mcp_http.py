@@ -23,6 +23,7 @@ import ssl
 import stat
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
@@ -35,6 +36,13 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 # A stream is dropped rather than growing without bound if a client stops
 # reading; progress notifications are not worth unbounded memory.
 NOTIFICATION_QUEUE_LIMIT = 1000
+# Transport budgets. A thread-per-connection server needs a hard cap or a few
+# idle sockets exhaust it; every read and write needs a deadline or a client
+# that trickles bytes holds a worker forever.
+MAX_CONNECTIONS = 32
+MAX_SSE_STREAMS = 8
+REQUEST_TIMEOUT = 30.0
+SSE_MAX_SECONDS = 3600.0
 
 
 def is_loopback(host: str) -> bool:
@@ -53,9 +61,14 @@ class NotificationHub:
         self._streams: List["queue.Queue[Optional[Dict[str, Any]]]"] = []
         self._lock = threading.Lock()
 
-    def subscribe(self) -> "queue.Queue[Optional[Dict[str, Any]]]":
+    def subscribe(
+        self, max_streams: Optional[int] = None
+    ) -> "Optional[queue.Queue[Optional[Dict[str, Any]]]]":
+        """Open a stream, or return ``None`` when ``max_streams`` are already open."""
         stream: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(self._limit)
         with self._lock:
+            if max_streams is not None and len(self._streams) >= max_streams:
+                return None
             self._streams.append(stream)
         return stream
 
@@ -103,10 +116,20 @@ class _Handler(BaseHTTPRequestHandler):
     hub: NotificationHub
     allowed_origins: Tuple[str, ...]
 
+    def setup(self) -> None:
+        # StreamRequestHandler applies ``timeout`` to the socket, which bounds
+        # every blocking read and write (including the TLS handshake).
+        self.timeout = self.server.request_timeout  # type: ignore[attr-defined,misc]
+        super().setup()
+
     # -------------------------------------------------------------- helpers
     def _reject(self, code: int, message: str) -> None:
+        # A rejected request may leave an unread body on the socket; reusing
+        # the connection would parse it as the next request.
+        self.close_connection = True
         body = json.dumps({"error": message}).encode()
         self.send_response(code)
+        self.send_header("Connection", "close")
         if code == 401:
             self.send_header("WWW-Authenticate", 'Bearer realm="evilwaf-mcp"')
         self.send_header("Content-Type", "application/json")
@@ -162,16 +185,29 @@ class _Handler(BaseHTTPRequestHandler):
             self._reject(406, "Accept must include application/json")
             return
 
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
+        if self.headers.get("Transfer-Encoding") is not None:
+            self._reject(501, "Transfer-Encoding is not supported; send Content-Length")
+            return
+        lengths = self.headers.get_all("Content-Length") or []
+        if not lengths:
+            self._reject(411, "Content-Length is required")
+            return
+        if len(lengths) != 1 or not (lengths[0].isascii() and lengths[0].isdigit()):
             self._reject(400, "invalid Content-Length")
             return
+        length = int(lengths[0])
         if length > MAX_BODY_BYTES:
             self._reject(413, f"body exceeds {MAX_BODY_BYTES} bytes")
             return
 
-        raw = self.rfile.read(length) if length else b""
+        try:
+            raw = self._read_body(length)
+        except TimeoutError:
+            self._reject(408, "request body not received in time")
+            return
+        except ValueError:
+            self._reject(400, "request body shorter than Content-Length")
+            return
         try:
             message = json.loads(raw or b"null")
         except json.JSONDecodeError as exc:
@@ -194,6 +230,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._respond_json(response)
 
+    def _read_body(self, length: int) -> bytes:
+        """Read exactly ``length`` bytes inside one overall deadline.
+
+        The socket timeout only bounds a single read, so a client sending one
+        byte every few seconds would otherwise hold the worker indefinitely.
+        """
+        deadline = time.monotonic() + self.server.request_timeout  # type: ignore[attr-defined]
+        chunks: List[bytes] = []
+        remaining = length
+        while remaining:
+            if time.monotonic() > deadline:
+                raise TimeoutError("body deadline exceeded")
+            chunk = self.rfile.read1(min(remaining, 65536))
+            if not chunk:
+                raise ValueError("connection closed mid-body")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
     def _respond_json(self, payload: Dict[str, Any]) -> None:
         body = json.dumps(payload, default=str).encode()
         self.send_response(200)
@@ -210,14 +265,20 @@ class _Handler(BaseHTTPRequestHandler):
             self._reject(406, "GET requires Accept: text/event-stream")
             return
 
-        stream = self.server.hub.subscribe()  # type: ignore[attr-defined]
+        stream = self.server.hub.subscribe(  # type: ignore[attr-defined]
+            self.server.max_streams  # type: ignore[attr-defined]
+        )
+        if stream is None:
+            self._reject(503, "too many open notification streams")
+            return
+        end = time.monotonic() + self.server.sse_max_seconds  # type: ignore[attr-defined]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Connection", "close")
         self.end_headers()
         try:
-            while True:
+            while time.monotonic() < end:
                 try:
                     payload = stream.get(timeout=1.0)
                 except queue.Empty:
@@ -231,6 +292,8 @@ class _Handler(BaseHTTPRequestHandler):
                 frame = f"data: {json.dumps(payload, default=str)}\n\n"
                 self.wfile.write(frame.encode())
                 self.wfile.flush()
+            # Lifetime reached: end the stream so the client reconnects.
+            self.close_connection = True
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
         finally:
@@ -258,12 +321,46 @@ class MCPHTTPServer(ThreadingHTTPServer):
         token: str,
         hub: NotificationHub,
         allowed_origins: Tuple[str, ...] = (),
+        max_connections: int = MAX_CONNECTIONS,
+        max_streams: int = MAX_SSE_STREAMS,
+        request_timeout: float = REQUEST_TIMEOUT,
+        sse_max_seconds: float = SSE_MAX_SECONDS,
     ) -> None:
         super().__init__(address, _Handler)
+        self.max_streams = max_streams
+        self.request_timeout = request_timeout
+        self.sse_max_seconds = sse_max_seconds
+        self._slots = threading.BoundedSemaphore(max_connections)
         self.mcp = mcp
         self.token = token
         self.hub = hub
         self.allowed_origins = allowed_origins
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        # One worker thread per connection, so the connection budget is the
+        # worker budget. Over budget: answer 503 inline and free the socket.
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.settimeout(1.0)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n"
+                    b"Connection: close\r\nContent-Length: 0\r\n\r\n"
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 def load_or_create_token_file(path: str) -> Tuple[str, bool]:
@@ -320,6 +417,10 @@ def build_http_server(
     tls_cert: Optional[str] = None,
     tls_key: Optional[str] = None,
     trusted_tls_termination: bool = False,
+    max_connections: int = MAX_CONNECTIONS,
+    max_streams: int = MAX_SSE_STREAMS,
+    request_timeout: float = REQUEST_TIMEOUT,
+    sse_max_seconds: float = SSE_MAX_SECONDS,
 ) -> Tuple[MCPHTTPServer, str]:
     """Create the listener. Raises ValueError for a refused bind."""
     if bool(tls_cert) != bool(tls_key):
@@ -341,7 +442,17 @@ def build_http_server(
     hub = NotificationHub()
     mcp = EvilWAFMCPServer(scope, notification_sink=hub.publish)
     resolved = token or generate_token()
-    server = MCPHTTPServer((host, port), mcp, resolved, hub, allowed_origins)
+    server = MCPHTTPServer(
+        (host, port),
+        mcp,
+        resolved,
+        hub,
+        allowed_origins,
+        max_connections=max_connections,
+        max_streams=max_streams,
+        request_timeout=request_timeout,
+        sse_max_seconds=sse_max_seconds,
+    )
     if tls_cert and tls_key:
         # Handshake lazily so a stalled client cannot block the accept loop.
         server.socket = _server_tls_context(tls_cert, tls_key).wrap_socket(

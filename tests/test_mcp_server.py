@@ -81,11 +81,12 @@ class FakeInterceptor:
     def export_ca_certificates(self, export_dir=None):
         return {"ca_cert": f"{export_dir or '/tmp'}/evilwaf-ca.crt"}
 
-    def add_record(self, host="target.test", status=200, blocked=False):
+    def add_record(self, host="target.test", status=200, blocked=False, request_id=None):
+        headers = {"x-evilwaf-request-id": request_id} if request_id else {}
         self._records.append(
             ProxyRecord(
                 request=InterceptedRequest(
-                    method="GET", host=host, path="/", timestamp=1.0
+                    method="GET", host=host, path="/", timestamp=1.0, headers=headers
                 ),
                 response=InterceptedResponse(status_code=status),
                 passed=not blocked,
@@ -1964,8 +1965,11 @@ class RequestSendTest(unittest.TestCase):
                 timeout=timeout,
                 proxy=session.interceptor.get_listen_address(),
             )
-            interceptor.add_record(host=IN_SCOPE, status=status, blocked=blocked)
+            interceptor.add_record(
+                host=IN_SCOPE, status=status, blocked=blocked, request_id="rid-1"
+            )
             return {
+                "request_id": "rid-1",
                 "status_code": status,
                 "response_bytes": 7,
                 "elapsed_seconds": 0.01,
@@ -2032,8 +2036,9 @@ class RequestSendTest(unittest.TestCase):
         def fake_send(session, url, method, headers, body, timeout):
             # Append a record so the settle wait returns at once; this test is
             # about the budget, not about record arrival.
-            session.interceptor.add_record(host=IN_SCOPE)
+            session.interceptor.add_record(host=IN_SCOPE, request_id="rid-b")
             return {
+                "request_id": "rid-b",
                 "status_code": 200,
                 "response_bytes": 0,
                 "elapsed_seconds": 0.0,
@@ -2078,8 +2083,9 @@ class RequestReplayTest(unittest.TestCase):
 
         def fake_send(session, url, method, headers, body, timeout):
             sent.update(url=url, method=method, headers=dict(headers), body=body)
-            interceptor.add_record(host=IN_SCOPE, status=200)
+            interceptor.add_record(host=IN_SCOPE, status=200, request_id="rid-r")
             return {
+                "request_id": "rid-r",
                 "status_code": 200,
                 "response_bytes": 2,
                 "elapsed_seconds": 0.01,
@@ -2385,7 +2391,7 @@ class SendTransportEdgeTest(unittest.TestCase):
 
     def test_the_settle_loop_waits_for_a_late_record(self):
         server, interceptor, session = self._session()
-        interceptor.add_record(host=IN_SCOPE)
+        interceptor.add_record(host=IN_SCOPE, request_id="late")
         real = interceptor.get_records
         calls = {"n": 0}
 
@@ -2395,7 +2401,7 @@ class SendTransportEdgeTest(unittest.TestCase):
             return [] if calls["n"] == 1 else real()
 
         interceptor.get_records = late
-        summary = server._record_after_send(session, 0, 5.0)
+        summary = server._record_after_send(session, "late", 5.0)
         self.assertIsNotNone(summary)
         self.assertGreaterEqual(calls["n"], 2)
 
