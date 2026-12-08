@@ -10,6 +10,7 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +33,64 @@ CENSYS_API_ID          = os.getenv("CENSYS_API_ID")
 CENSYS_API_SECRET      = os.getenv("CENSYS_API_SECRET")
 
 _DATA_DIR = Path(__file__).parent / "data"
+
+
+class BoundedExecutor(ThreadPoolExecutor):
+    """A thread pool whose ``with`` block cannot outlive a cancelled scan.
+
+    ``ThreadPoolExecutor.__exit__`` waits for every queued job, so cancelling
+    an ``asyncio.wait_for`` around a scanner blocked the event loop until the
+    slowest worker finished and let queued work keep starting after the
+    deadline. Here, leaving the block (normally or by cancellation) stops new
+    work: queued jobs are cancelled, jobs that already dequeued see the stop
+    flag and do nothing, and the loop is never blocked. A job that is already
+    running cannot be interrupted, but every call in this module has its own
+    socket/HTTP timeout, which is the bound on how long it lingers.
+    """
+
+    _lock = threading.Lock()
+    _abandoned = 0
+
+    def __init__(self, max_workers: Optional[int] = None) -> None:
+        super().__init__(max_workers=max_workers, thread_name_prefix="evilwaf-scan")
+        self._stop = threading.Event()
+        self._active = 0
+        self._owed = 0
+
+    def submit(self, fn, /, *args, **kwargs):  # type: ignore[no-untyped-def,override]
+        def guarded():  # type: ignore[no-untyped-def]
+            with BoundedExecutor._lock:
+                if self._stop.is_set():
+                    return None
+                self._active += 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                with BoundedExecutor._lock:
+                    self._active -= 1
+                    if self._owed:
+                        self._owed -= 1
+                        BoundedExecutor._abandoned -= 1
+
+        return super().submit(guarded)
+
+    def abort(self) -> None:
+        with BoundedExecutor._lock:
+            if not self._stop.is_set():
+                self._stop.set()
+                # Whatever is mid-call now outlives the scan; count it until it ends.
+                self._owed = self._active
+                BoundedExecutor._abandoned += self._active
+        self.shutdown(wait=False, cancel_futures=True)
+
+    def __exit__(self, *exc: Any) -> None:
+        self.abort()
+
+    @classmethod
+    def abandoned_workers(cls) -> int:
+        """Jobs still running after their scan was abandoned (timed out)."""
+        with cls._lock:
+            return cls._abandoned
 
 
 def _load_json(filename: str) -> dict | list:
@@ -655,7 +714,7 @@ class DNSHistoryScanner:
         results: list[OriginResult] = []
         sources = list(_DNS_HISTORY_SOURCES)
 
-        with ThreadPoolExecutor(max_workers=max(1, len(sources) + 2)) as ex:
+        with BoundedExecutor(max_workers=max(1, len(sources) + 2)) as ex:
             futs = [loop.run_in_executor(ex, _fetch_url, u.format(domain=self.domain))
                     for u in sources]
 
@@ -771,7 +830,7 @@ class SSLCertificateScanner:
         loop    = asyncio.get_event_loop()
         results: list[OriginResult] = []
 
-        with ThreadPoolExecutor(max_workers=max(1, len(_CT_LOG_SOURCES))) as ex:
+        with BoundedExecutor(max_workers=max(1, len(_CT_LOG_SOURCES))) as ex:
             responses = await asyncio.gather(
                 *[loop.run_in_executor(ex, _fetch_url, u.format(domain=self.domain))
                   for u in _CT_LOG_SOURCES],
@@ -784,7 +843,7 @@ class SSLCertificateScanner:
                 subs.extend(self._parse_ct(resp))
         subs = list(set(subs))
 
-        with ThreadPoolExecutor(max_workers=30) as ex:
+        with BoundedExecutor(max_workers=30) as ex:
             resolved = await asyncio.gather(
                 *[loop.run_in_executor(ex, _resolve_hostname, s) for s in subs],
                 return_exceptions=True,
@@ -797,7 +856,7 @@ class SSLCertificateScanner:
                 if not is_waf:
                     candidate_ips.append(ip)
 
-        with ThreadPoolExecutor(max_workers=20) as ex:
+        with BoundedExecutor(max_workers=20) as ex:
             cert_checks = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._probe_cert_san, ip)
                   for ip in candidate_ips],
@@ -863,7 +922,7 @@ class SubdomainEnumerator:
     async def _passive_enum(self) -> list[str]:
         loop = asyncio.get_event_loop()
         subs: list[str] = []
-        with ThreadPoolExecutor(max_workers=max(1, len(_PASSIVE_SUBDOMAIN_SOURCES))) as ex:
+        with BoundedExecutor(max_workers=max(1, len(_PASSIVE_SUBDOMAIN_SOURCES))) as ex:
             responses = await asyncio.gather(
                 *[loop.run_in_executor(ex, _fetch_url, u.format(domain=self.domain))
                   for u in _PASSIVE_SUBDOMAIN_SOURCES],
@@ -878,7 +937,7 @@ class SubdomainEnumerator:
         passive  = await self._passive_enum()
         all_subs = list(set(_SUBDOMAIN_WORDLIST + passive))
         loop     = asyncio.get_event_loop()
-        with ThreadPoolExecutor(max_workers=100) as ex:
+        with BoundedExecutor(max_workers=100) as ex:
             resolved = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._resolve, s) for s in all_subs],
                 return_exceptions=True,
@@ -951,7 +1010,7 @@ class DNSMisconfigurationScanner:
         results: list[OriginResult] = []
         all_types = self.RECORD_TYPES + ["DMARC", "SPF"]
 
-        with ThreadPoolExecutor(max_workers=len(all_types) + 2) as ex:
+        with BoundedExecutor(max_workers=len(all_types) + 2) as ex:
             all_results = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._query_record, rt) for rt in all_types],
                 loop.run_in_executor(ex, self._check_zone_transfer),
@@ -1041,7 +1100,7 @@ class CloudProviderLeakScanner:
     async def scan(self) -> list[OriginResult]:
         loop    = asyncio.get_event_loop()
         results: list[OriginResult] = []
-        with ThreadPoolExecutor(max_workers=2) as ex:
+        with BoundedExecutor(max_workers=2) as ex:
             all_results = await asyncio.gather(
                 loop.run_in_executor(ex, self._follow_cname_chain, self.domain),
                 loop.run_in_executor(ex, self._check_txt_spf_includes),
@@ -1067,7 +1126,7 @@ class GitHubLeakScanner:
     async def scan(self) -> list[OriginResult]:
         loop    = asyncio.get_event_loop()
         results: list[OriginResult] = []
-        with ThreadPoolExecutor(max_workers=max(1, len(_CODE_SEARCH_SOURCES))) as ex:
+        with BoundedExecutor(max_workers=max(1, len(_CODE_SEARCH_SOURCES))) as ex:
             responses = await asyncio.gather(
                 *[loop.run_in_executor(ex, _fetch_url, u.format(domain=self.domain))
                   for u in _CODE_SEARCH_SOURCES],
@@ -1121,7 +1180,7 @@ class HTTPHeaderLeakScanner:
     async def scan(self) -> list[OriginResult]:
         loop    = asyncio.get_event_loop()
         results: list[OriginResult] = []
-        with ThreadPoolExecutor(max_workers=max(1, len(_HTTP_PROBE_PATHS))) as ex:
+        with BoundedExecutor(max_workers=max(1, len(_HTTP_PROBE_PATHS))) as ex:
             all_results = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._probe_path, p) for p in _HTTP_PROBE_PATHS],
                 return_exceptions=True,
@@ -1208,7 +1267,7 @@ class FaviconHashScanner:
     async def scan(self) -> list[OriginResult]:
         loop    = asyncio.get_event_loop()
         results: list[OriginResult] = []
-        with ThreadPoolExecutor(max_workers=len(self._FAVICON_PATHS)) as ex:
+        with BoundedExecutor(max_workers=len(self._FAVICON_PATHS)) as ex:
             favicons = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._fetch_favicon, p)
                   for p in self._FAVICON_PATHS],
@@ -1330,7 +1389,7 @@ class ASNRangeScanner:
             return results
         prefixes = await loop.run_in_executor(None, self._get_asn_prefixes, asn)
         small    = [p for p in prefixes if "/" in p and int(p.split("/")[1]) >= 24]
-        with ThreadPoolExecutor(max_workers=10) as ex:
+        with BoundedExecutor(max_workers=10) as ex:
             all_ips = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._scan_prefix, p) for p in small[:20]],
                 return_exceptions=True,
@@ -1375,7 +1434,7 @@ class CrossSourceCorrelator:
 
         if newly_verified:
             loop = asyncio.get_event_loop()
-            with ThreadPoolExecutor(max_workers=min(10, len(newly_verified))) as ex:
+            with BoundedExecutor(max_workers=min(10, len(newly_verified))) as ex:
                 verify_results = await asyncio.gather(
                     *[loop.run_in_executor(ex, self._verifier.verify, c.ip)
                       for c in newly_verified],
@@ -1517,6 +1576,7 @@ class OriginServerIPHunter:
                 outcome = "timeout"
             except Exception:
                 outcome = "error"
+            abandoned = BoundedExecutor.abandoned_workers()
             # Progress is reported for every outcome, not just success: a
             # scanner that timed out is exactly what a caller wants to see.
             self._scanners_done += 1
@@ -1525,6 +1585,7 @@ class OriginServerIPHunter:
                     "scanner": name,
                     "outcome": outcome,
                     "results": found,
+                    "abandoned_workers": abandoned,
                     "completed": self._scanners_done,
                     "total": total,
                 }
@@ -1537,7 +1598,7 @@ class OriginServerIPHunter:
         if self._verify and candidates:
             unverified = [c for c in candidates if not c.has_evidence]
             if unverified:
-                with ThreadPoolExecutor(max_workers=20) as ex:
+                with BoundedExecutor(max_workers=20) as ex:
                     verify_results = await asyncio.gather(
                         *[loop.run_in_executor(ex, self._verifier.verify, c.ip)
                           for c in unverified],
@@ -1557,7 +1618,7 @@ class OriginServerIPHunter:
                         )
 
         if self._enrich and candidates:
-            with ThreadPoolExecutor(max_workers=10) as ex:
+            with BoundedExecutor(max_workers=10) as ex:
                 await asyncio.gather(
                     *[loop.run_in_executor(ex, self._enricher.enrich, c)
                       for c in candidates],
