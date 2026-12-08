@@ -9,9 +9,9 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i
-from core.record_store import RecordStore
-import core.record_store as rs
+import evilwaf.core.interceptor as i
+from evilwaf.core.record_store import RecordStore
+import evilwaf.core.record_store as rs
 
 
 class RecordSpoolTest(unittest.TestCase):

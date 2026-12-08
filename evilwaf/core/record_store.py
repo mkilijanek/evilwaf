@@ -12,8 +12,8 @@ import time
 from collections import deque
 from typing import Any, Deque, Dict, List, Optional
 
-from core.models import REQUEST_ID_HEADER, ProxyRecord
-from core.redaction import RedactionPolicy
+from evilwaf.core.models import REQUEST_ID_HEADER, ProxyRecord
+from evilwaf.core.redaction import RedactionPolicy
 
 
 CAPTURE_BODY_LIMIT = 1024 * 1024

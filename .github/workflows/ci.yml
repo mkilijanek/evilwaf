@@ -36,7 +36,7 @@ jobs:
 
       - name: Run tests with coverage
         run: |
-          coverage run --source=core,chemistry -m unittest discover -s tests -v
+          coverage run --source=evilwaf.core,evilwaf.chemistry -m unittest discover -s tests -v
           coverage report -m --fail-under=100
 
   quality:
@@ -65,15 +65,15 @@ jobs:
 
       - name: Lint (Ruff)
         run: |
-          ruff check core chemistry evilwaf.py --select F,E9
+          ruff check evilwaf --select F,E9
 
       - name: Format check (Black)
         run: |
-          black --check core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py core/mcp_http.py core/destination_policy.py core/authority.py core/redaction.py
+          black --check evilwaf/core/models.py evilwaf/core/pipeline.py evilwaf/core/mcp_scope.py evilwaf/core/mcp_server.py evilwaf/core/mcp_http.py evilwaf/core/destination_policy.py evilwaf/core/authority.py evilwaf/core/redaction.py
 
       - name: Type check (Mypy)
         run: |
-          mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py core/mcp_scope.py core/mcp_server.py core/mcp_http.py core/destination_policy.py core/authority.py core/redaction.py
+          mypy --strict --follow-imports=skip --ignore-missing-imports evilwaf/core/models.py evilwaf/core/pipeline.py evilwaf/core/mcp_scope.py evilwaf/core/mcp_server.py evilwaf/core/mcp_http.py evilwaf/core/destination_policy.py evilwaf/core/authority.py evilwaf/core/redaction.py
           mypy --strict --ignore-missing-imports benchmarks/proxy_benchmark.py benchmarks/check_budgets.py
           mypy --follow-imports=skip --ignore-missing-imports \
             --check-untyped-defs \
@@ -83,12 +83,12 @@ jobs:
             --disable-error-code=assignment \
             --disable-error-code=union-attr \
             --disable-error-code=import-untyped \
-            core/interceptor.py \
-            chemistry/proxy_rotator.py \
-            chemistry/tls_rotator.py \
-            chemistry/tor_rotator.py \
-            chemistry/tcp_options.py \
-            chemistry/origin_server_ip.py
+            evilwaf/core/interceptor.py \
+            evilwaf/chemistry/proxy_rotator.py \
+            evilwaf/chemistry/tls_rotator.py \
+            evilwaf/chemistry/tor_rotator.py \
+            evilwaf/chemistry/tcp_options.py \
+            evilwaf/chemistry/origin_server_ip.py
 
   dependency-security:
     runs-on: ubuntu-latest
@@ -179,7 +179,7 @@ jobs:
 
       - name: Start EvilWAF
         run: |
-          python evilwaf.py -t http://127.0.0.1:18080 --no-tui --listen-host 127.0.0.1 --listen-port 8080 >/tmp/evilwaf.log 2>&1 &
+          python -m evilwaf.cli -t http://127.0.0.1:18080 --no-tui --listen-host 127.0.0.1 --listen-port 8080 >/tmp/evilwaf.log 2>&1 &
           echo $! > /tmp/evilwaf.pid
           sleep 5
 

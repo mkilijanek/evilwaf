@@ -1,6 +1,6 @@
 import unittest
 
-from core.waf_detector import WAFDetector
+from evilwaf.core.waf_detector import WAFDetector
 
 
 class WAFDetectorTest(unittest.TestCase):

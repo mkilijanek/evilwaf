@@ -5,7 +5,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from core.mcp_scope import (  # noqa: E402
+from evilwaf.core.mcp_scope import (  # noqa: E402
     SCOPE_ENV_VAR,
     SCOPE_FILE_ENV_VAR,
     ScopeError,

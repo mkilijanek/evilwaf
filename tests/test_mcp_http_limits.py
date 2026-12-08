@@ -13,8 +13,8 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.mcp_http as mh  # noqa: E402
-from core.mcp_scope import TargetScope  # noqa: E402
+import evilwaf.core.mcp_http as mh  # noqa: E402
+from evilwaf.core.mcp_scope import TargetScope  # noqa: E402
 
 
 class Base(unittest.TestCase):

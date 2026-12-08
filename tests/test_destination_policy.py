@@ -2,9 +2,9 @@ import socket
 import unittest
 from unittest import mock
 
-from core.destination_policy import DestinationDenied, DestinationPolicy
-from core.interceptor import Interceptor, MITMHandshaker
-from core.mcp_scope import TargetScope
+from evilwaf.core.destination_policy import DestinationDenied, DestinationPolicy
+from evilwaf.core.interceptor import Interceptor, MITMHandshaker
+from evilwaf.core.mcp_scope import TargetScope
 
 PUBLIC = "93.184.216.34"
 
@@ -243,7 +243,7 @@ class InterceptorEnforcementTest(unittest.TestCase):
         ca = mock.Mock()
         ca.get_certificate_for_host.return_value = ("c", "k")
         hs = MITMHandshaker(ca, destination_policy=pol)
-        with mock.patch("core.interceptor.TLSContextFactory.server_context"):
+        with mock.patch("evilwaf.core.interceptor.TLSContextFactory.server_context"):
             result = hs.perform(mock.MagicMock(), "ok.test", 443)
         pol.check.assert_any_call("ok.test", 443, resolve=False)
         pol.create_connection.assert_called_once_with("ok.test", 443, 15)
@@ -258,7 +258,7 @@ class InterceptorEnforcementTest(unittest.TestCase):
         ca.get_certificate_for_host.return_value = ("c", "k")
         hs = MITMHandshaker(ca, override_ip="10.0.0.9",
                             proxy_rotator=rot, destination_policy=pol)
-        with mock.patch("core.interceptor.TLSContextFactory.server_context"):
+        with mock.patch("evilwaf.core.interceptor.TLSContextFactory.server_context"):
             hs.perform(mock.MagicMock(), "ok.test", 443)
         pol.check.assert_any_call("ok.test", 443, resolve=False)
         pol.check.assert_any_call("10.0.0.9", 443, resolve=False)
@@ -304,7 +304,7 @@ class McpWiringTest(unittest.TestCase):
         import sys
         import types
 
-        from core import mcp_server as ms
+        from evilwaf.core import mcp_server as ms
 
         mod = types.ModuleType("requests")
         mod.RequestException = Exception

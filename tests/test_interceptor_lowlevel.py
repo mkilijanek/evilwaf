@@ -10,7 +10,7 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i
+import evilwaf.core.interceptor as i
 
 
 class InterceptorLowLevelTest(unittest.TestCase):
@@ -128,7 +128,7 @@ class InterceptorLowLevelTest(unittest.TestCase):
 
         sock = mock.Mock()
         sock.recv.return_value = b"abc"
-        with mock.patch("core.interceptor.h2", fake_h2, create=True):
+        with mock.patch("evilwaf.core.interceptor.h2", fake_h2, create=True):
             c = i.H2Connection(sock, is_server=True, hostname="x")
             c.initiate()
             ev = c.recv_events()
@@ -176,7 +176,7 @@ class InterceptorLowLevelTest(unittest.TestCase):
 
         sock = mock.Mock()
         sock.recv.side_effect = i.socket.timeout()
-        with mock.patch("core.interceptor.h2", fake_h2, create=True):
+        with mock.patch("evilwaf.core.interceptor.h2", fake_h2, create=True):
             c = i.H2Connection(sock, is_server=False, hostname="x")
             self.assertEqual(c.recv_events(), [])
             with self.assertRaises(Exception):

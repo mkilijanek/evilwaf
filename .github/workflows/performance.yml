@@ -34,7 +34,7 @@ jobs:
 
       - name: Start EvilWAF
         run: |
-          python evilwaf.py -t http://127.0.0.1:18080 --no-tui --listen-host 127.0.0.1 --listen-port 8080 >/tmp/evilwaf.log 2>&1 &
+          python -m evilwaf.cli -t http://127.0.0.1:18080 --no-tui --listen-host 127.0.0.1 --listen-port 8080 >/tmp/evilwaf.log 2>&1 &
           echo $! > /tmp/evilwaf.pid
           sleep 5
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import http.client
+import importlib.resources
 import ipaddress
 import json
 import os
@@ -16,7 +17,6 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
-from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from urllib.request import Request, urlopen
 
@@ -24,7 +24,7 @@ import dns.query
 import dns.resolver
 import dns.zone
 
-from core.waf_detector import WAFDetector as WAFSignatureDetector
+from evilwaf.core.waf_detector import WAFDetector as WAFSignatureDetector
 
 SHODAN_API_KEY         = os.getenv("SHODAN_API_KEY")
 SECURITYTRAILS_API_KEY = os.getenv("SECURITYTRAILS_API_KEY")
@@ -32,7 +32,7 @@ VIRUSTOTAL_API_KEY     = os.getenv("VIRUSTOTAL_API_KEY")
 CENSYS_API_ID          = os.getenv("CENSYS_API_ID")
 CENSYS_API_SECRET      = os.getenv("CENSYS_API_SECRET")
 
-_DATA_DIR = Path(__file__).parent / "data"
+_DATA_DIR = importlib.resources.files("evilwaf.chemistry") / "data"
 
 
 class BoundedExecutor(ThreadPoolExecutor):
@@ -94,12 +94,12 @@ class BoundedExecutor(ThreadPoolExecutor):
 
 
 def _load_json(filename: str) -> dict | list:
-    with open(_DATA_DIR / filename, "r", encoding="utf-8") as f:
+    with (_DATA_DIR / filename).open("r", encoding="utf-8") as f:
         return json.load(f)
 
 
 def _load_lines(filename: str) -> list[str]:
-    with open(_DATA_DIR / filename, "r", encoding="utf-8") as f:
+    with (_DATA_DIR / filename).open("r", encoding="utf-8") as f:
         return [ln.strip() for ln in f if ln.strip() and not ln.startswith("#")]
 
 

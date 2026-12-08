@@ -9,7 +9,7 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.interceptor as i  # noqa: E402
+import evilwaf.core.interceptor as i  # noqa: E402
 
 
 def mode_of(path):

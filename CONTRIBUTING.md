@@ -20,14 +20,14 @@ pip install -r requirements.lock -r requirements-dev.txt
 Then run the same gates CI enforces:
 
 ```bash
-# Tests + coverage (CI requires 100% over core/ and chemistry/)
-coverage run --source=core,chemistry -m unittest discover -s tests -v
+# Tests + coverage (CI requires 100% over evilwaf/core/ and evilwaf/chemistry/)
+coverage run --source=evilwaf.core,evilwaf.chemistry -m unittest discover -s tests -v
 coverage report -m --fail-under=100
 
 # Lint, format, types
-ruff check core chemistry evilwaf.py --select F,E9
-black --check core/models.py core/pipeline.py
-mypy --strict --follow-imports=skip --ignore-missing-imports core/models.py core/pipeline.py
+ruff check evilwaf --select F,E9
+black --check evilwaf/core/models.py evilwaf/core/pipeline.py
+mypy --strict --follow-imports=skip --ignore-missing-imports evilwaf/core/models.py evilwaf/core/pipeline.py
 
 # Dependency audit
 pip-audit -r requirements.lock

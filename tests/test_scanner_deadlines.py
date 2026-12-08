@@ -13,7 +13,7 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-import chemistry.origin_server_ip as o  # noqa: E402
+import evilwaf.chemistry.origin_server_ip as o  # noqa: E402
 
 
 class _Slow:

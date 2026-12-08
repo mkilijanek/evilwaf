@@ -6,7 +6,7 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import chemistry.origin_server_ip as o
+import evilwaf.chemistry.origin_server_ip as o
 
 
 class ScannerFlowTest(unittest.IsolatedAsyncioTestCase):

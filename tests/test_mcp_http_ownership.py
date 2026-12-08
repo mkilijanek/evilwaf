@@ -12,8 +12,8 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(__file__))
 import _deps  # noqa: F401,E402
 
-import core.mcp_http as mh  # noqa: E402
-from core.mcp_scope import TargetScope  # noqa: E402
+import evilwaf.core.mcp_http as mh  # noqa: E402
+from evilwaf.core.mcp_scope import TargetScope  # noqa: E402
 
 INIT = {
     "jsonrpc": "2.0",

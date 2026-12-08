@@ -19,7 +19,7 @@ from _deps import install_dependency_stubs  # noqa: E402
 
 install_dependency_stubs()
 
-import core.interceptor as i  # noqa: E402
+import evilwaf.core.interceptor as i  # noqa: E402
 
 try:
     import h2.events as h2e

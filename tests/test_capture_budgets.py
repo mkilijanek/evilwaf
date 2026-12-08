@@ -1,10 +1,10 @@
 import threading
 import unittest
 
-import core.interceptor as i
-from core.h2_streams import StreamTable
-from core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
-from core.record_store import RecordStore
+import evilwaf.core.interceptor as i
+from evilwaf.core.h2_streams import StreamTable
+from evilwaf.core.models import InterceptedRequest, InterceptedResponse, ProxyRecord
+from evilwaf.core.record_store import RecordStore
 
 
 class Sock:

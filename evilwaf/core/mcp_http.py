@@ -9,7 +9,7 @@ An HTTP-reachable EvilWAF is an HTTP-reachable scanner, so the listener is
 closed by default in three independent ways: it binds loopback unless a
 non-loopback bind is explicitly requested, it refuses every request without a
 bearer token, and it refuses browser-originated requests whose ``Origin`` it
-does not recognise. The ``core.mcp_scope`` allowlist still applies per call
+does not recognise. The ``evilwaf.core.mcp_scope`` allowlist still applies per call
 and is not reachable from the wire.
 """
 
@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 
-from core.mcp_server import EvilWAFMCPServer, PARSE_ERROR, _error_response
+from evilwaf.core.mcp_server import EvilWAFMCPServer, PARSE_ERROR, _error_response
 
 MCP_PATH = "/mcp"
 MAX_BODY_BYTES = 4 * 1024 * 1024

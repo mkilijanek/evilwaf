@@ -8,8 +8,8 @@ from tls_client_identifiers import SUPPORTED_CLIENT_IDENTIFIERS
 install_dependency_stubs()
 
 import tls_client  # noqa: E402
-import chemistry.tls_rotator as tls_rotator  # noqa: E402
-from chemistry.tls_rotator import (  # noqa: E402
+import evilwaf.chemistry.tls_rotator as tls_rotator  # noqa: E402
+from evilwaf.chemistry.tls_rotator import (  # noqa: E402
     TLSFingerprinter,
     TLSIdentifierError,
     library_identifiers,

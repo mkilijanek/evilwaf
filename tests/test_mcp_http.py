@@ -18,9 +18,9 @@ from _deps import install_dependency_stubs
 
 install_dependency_stubs()
 
-import core.mcp_http as mh  # noqa: E402
-from core.mcp_scope import TargetScope  # noqa: E402
-from core.mcp_server import PARSE_ERROR  # noqa: E402
+import evilwaf.core.mcp_http as mh  # noqa: E402
+from evilwaf.core.mcp_scope import TargetScope  # noqa: E402
+from evilwaf.core.mcp_server import PARSE_ERROR  # noqa: E402
 
 IN_SCOPE = "target.test"
 
@@ -623,7 +623,7 @@ class SSEDisconnectTest(unittest.TestCase):
 
 class MainTransportTest(unittest.TestCase):
     def test_transport_http_delegates_with_the_parsed_flags(self):
-        import core.mcp_server as ms
+        import evilwaf.core.mcp_server as ms
 
         with (
             mock.patch.dict(
@@ -631,7 +631,7 @@ class MainTransportTest(unittest.TestCase):
                 {"EVILWAF_MCP_ALLOWED_TARGETS": IN_SCOPE},
                 clear=True,
             ),
-            mock.patch("core.mcp_http.serve_http", return_value=0) as serve_http,
+            mock.patch("evilwaf.core.mcp_http.serve_http", return_value=0) as serve_http,
         ):
             rc = ms.main(
                 [
@@ -657,7 +657,7 @@ class MainTransportTest(unittest.TestCase):
         self.assertTrue(kwargs["allow_remote"])
 
     def test_stdio_remains_the_default(self):
-        import core.mcp_server as ms
+        import evilwaf.core.mcp_server as ms
 
         with (
             mock.patch.dict(
@@ -666,7 +666,7 @@ class MainTransportTest(unittest.TestCase):
                 clear=True,
             ),
             mock.patch.object(ms, "serve", return_value=0) as serve,
-            mock.patch("core.mcp_http.serve_http") as serve_http,
+            mock.patch("evilwaf.core.mcp_http.serve_http") as serve_http,
         ):
             self.assertEqual(ms.main([]), 0)
         serve.assert_called_once()
