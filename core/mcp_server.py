@@ -33,6 +33,7 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from core.managed_storage import ManagedStorage, StoragePolicyError
+from core.destination_policy import DestinationDenied, DestinationPolicy
 from core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -360,8 +361,10 @@ class EvilWAFMCPServer:
         interceptor_factory: Optional[Callable[..., Any]] = None,
         notification_sink: Optional[Callable[[Dict[str, Any]], None]] = None,
         storage: Optional[ManagedStorage] = None,
+        resolver: Optional[Callable[..., Any]] = None,
     ):
         self._scope = scope if scope is not None else TargetScope()
+        self._policy = DestinationPolicy(self._scope, resolver=resolver)
         self._storage = storage if storage is not None else ManagedStorage()
         self._interceptor_factory = interceptor_factory
         self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
@@ -1365,6 +1368,7 @@ class EvilWAFMCPServer:
                 target_host=host,
                 record_limit=record_limit,
                 record_spool_path=spool_path or None,
+                destination_policy=self._policy,
             )
             interceptor.start()
             self._session_seq += 1
@@ -1778,7 +1782,9 @@ class EvilWAFMCPServer:
         url = target if "//" in target else f"https://{target}"
         detector = WAFDetector()
         try:
-            response = requests.get(url, timeout=10, allow_redirects=True)
+            response = self._policy.follow_redirects(requests.get, url, timeout=10)
+        except DestinationDenied as exc:
+            raise ToolError(f"authorization scope refused destination: {exc}") from exc
         except requests.RequestException as exc:
             _internal_error(exc, "waf_detect request")
             raise ToolError(f"request to {url} failed ({type(exc).__name__})") from exc

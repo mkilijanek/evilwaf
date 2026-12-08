@@ -108,6 +108,7 @@ def make_server(scope_entries=(IN_SCOPE, "10.0.0.0/8")):
         scope=TargetScope(list(scope_entries)),
         interceptor_factory=factory,
         storage=ManagedStorage(storage_root),
+        resolver=lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))],
     )
     return server, created
 
@@ -565,7 +566,7 @@ class WAFToolTest(unittest.TestCase):
                 self.text = body
                 self.cookies = {"__cfduid": "x"} if cookies is None else cookies
 
-        def get(url, timeout=None, allow_redirects=None):
+        def get(url, timeout=None, allow_redirects=None, **_kw):
             if raise_exc:
                 raise RequestException(raise_exc)
             return Resp()
