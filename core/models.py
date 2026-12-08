@@ -3,6 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
+REQUEST_ID_HEADER = "x-evilwaf-request-id"
+"""Internal correlation header: kept on the captured record, never forwarded."""
+
 
 @dataclass
 class InterceptedRequest:
