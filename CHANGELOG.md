@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- Records no longer claim transport operations they cannot evidence (FUNC-006, #116). Each record carries `operations` (name -> `requested`/`failed`/`verified`) and `technique` lists only verified ones. TCP/TLS fingerprint profiles are chosen by the engine but never applied to the upstream socket, so they are reported as `requested`, not applied. The protocol is verified only when a response was observed, and Tor is reported as `tor_rotation` (the exit identity changed), not as routing.
 - MCP HTTP transport now has explicit single-owner semantics (SEC-007, #105): `initialize` issues an `Mcp-Session-Id` that every later request must present, a second client is refused with `409`, `DELETE` ends only the owner's session, and an idle owner is evicted after 30 minutes. Clients that skip `initialize` or drop the header now get `400`.
 
 ### Added

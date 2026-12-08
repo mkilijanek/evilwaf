@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 REQUEST_ID_HEADER = "x-evilwaf-request-id"
 """Internal correlation header: kept on the captured record, never forwarded."""
@@ -159,6 +159,48 @@ def response_framing(
     return kept, str(len(body)), True
 
 
+# Operation states. A technique the engine merely selected is REQUESTED; it is
+# VERIFIED only when this request produced evidence that it took effect.
+OP_REQUESTED = "requested"
+OP_ATTEMPTED = "attempted"
+OP_FAILED = "failed"
+OP_VERIFIED = "verified"
+
+
+def operation_states(
+    protocol: str,
+    magic_state: Optional[Dict[str, Any]] = None,
+    observed: bool = True,
+) -> Dict[str, str]:
+    """What was requested and what is actually evidenced for one request.
+
+    ``protocol`` is the wire protocol used and counts as verified only when a
+    response was ``observed``. TCP/TLS fingerprint profiles are chosen by
+    ``Magic.apply`` but are not applied to the upstream socket, so they are
+    only ever REQUESTED. A Tor rotation is verified by ``rotate_and_verify``
+    (it proves the exit identity changed, not that this request used it).
+    """
+    ops: Dict[str, str] = {protocol: OP_VERIFIED if observed else OP_FAILED}
+    state = magic_state if isinstance(magic_state, dict) else {}
+
+    def section(name: str) -> Dict[str, Any]:
+        value = state.get(name)
+        return value if isinstance(value, dict) else {}
+
+    if section("tcp").get("profile"):
+        ops["tcp_fp"] = OP_REQUESTED
+    if section("tls").get("identifier"):
+        ops["tls_fp"] = OP_REQUESTED
+    tor = section("tor")
+    if "active" in tor:
+        ops["tor_rotation"] = OP_VERIFIED if tor["active"] else OP_FAILED
+    return ops
+
+
+def verified_operations(ops: Dict[str, str]) -> str:
+    return ",".join(n for n, s in ops.items() if s == OP_VERIFIED)
+
+
 @dataclass
 class ProxyRecord:
     request: InterceptedRequest = field(default_factory=InterceptedRequest)
@@ -170,6 +212,8 @@ class ProxyRecord:
     intercepted_https: bool = False
     decryption_successful: bool = False
     outcome: str = ""
+    # name -> OP_* state. ``technique_applied`` lists only the verified ones.
+    operations: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

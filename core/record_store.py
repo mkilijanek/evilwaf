@@ -85,6 +85,7 @@ class RecordStore:
             "passed": record.passed,
             "blocked": record.blocked,
             "technique": record.technique_applied,
+            "operations": dict(record.operations),
             "is_https": record.request.is_https,
             "response_time": record.response.response_time,
             "outcome": record.outcome,

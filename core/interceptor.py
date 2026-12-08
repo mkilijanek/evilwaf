@@ -55,6 +55,8 @@ from core.models import (
     ProxyRecord,
     WAF_BLOCK_STATUSES,
     classify_outcome,
+    operation_states,
+    verified_operations,
     REQUEST_ID_HEADER,
     header_pairs,
     response_framing,
@@ -883,10 +885,12 @@ class H2SessionHandler:
                                 is_https=True,
                                 http_version="2",
                             )
+                            ops = operation_states("h2")
                             record = ProxyRecord(
                                 request=req,
                                 response=resp,
-                                technique_applied="h2,tcp_fp",
+                                operations=ops,
+                                technique_applied=verified_operations(ops),
                                 passed=200 <= status < 400,
                                 blocked=self.is_waf_block(status),
                                 outcome=classify_outcome(resp),
@@ -1020,16 +1024,14 @@ class H2SessionHandler:
             except Exception:
                 break
 
-            techs = ["http/1.1"]
-            if magic_state.get("tcp", {}).get("profile"):
-                techs.append("tcp_fp")
-            if magic_state.get("tor", {}).get("active"):
-                techs.append("tor")
-
+            ops = operation_states(
+                "http/1.1", magic_state, observed=resp.status_code != 0
+            )
             record = ProxyRecord(
                 request=req,
                 response=resp,
-                technique_applied=",".join(techs),
+                operations=ops,
+                technique_applied=verified_operations(ops),
                 passed=200 <= resp.status_code < 400,
                 blocked=self.is_waf_block(resp.status_code),
                 outcome=classify_outcome(resp),
@@ -1346,12 +1348,16 @@ class Interceptor:
                     req = self._parse_request()
                     if interceptor_ref._callbacks["request"]:
                         interceptor_ref._callbacks["request"](req)
-                    interceptor_ref._magic.apply()
+                    magic_state = interceptor_ref._magic.apply()
                     resp = interceptor_ref._process_http_request(req)
+                    ops = operation_states(
+                        "http/1.1", magic_state, observed=not resp.transport_error
+                    )
                     record = ProxyRecord(
                         request=req,
                         response=resp,
-                        technique_applied="tcp_fp,tls_fp",
+                        operations=ops,
+                        technique_applied=verified_operations(ops),
                         passed=200 <= resp.status_code < 400,
                         blocked=interceptor_ref._is_waf_block(resp.status_code),
                         outcome=classify_outcome(resp),
