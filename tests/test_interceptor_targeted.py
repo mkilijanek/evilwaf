@@ -563,13 +563,16 @@ class InterceptorTargetedTest(unittest.TestCase):
         hparse = hcls.__new__(hcls)
         hparse.command = "POST"
         hparse.path = "/x"
-        hparse.headers = {"Host": "example.com:abc", "Content-Length": "1"}
+        hparse.headers = {"Host": "example.com:81", "Content-Length": "1"}
         class BadRead:
             def read(self, _):
                 raise Exception("x")
         hparse.rfile = BadRead()
         parsed = hparse._parse_request()
-        self.assertEqual(parsed.port, 80)
+        self.assertEqual((parsed.port, parsed.body), (81, b""))
+        hparse.headers = {"Host": "example.com:abc", "Content-Length": "1"}
+        with self.assertRaises(i.AuthorityError):
+            hparse._parse_request()
 
         hdisp = hcls.__new__(hcls)
         hdisp.send_error = mock.Mock(side_effect=Exception("x"))
