@@ -21,6 +21,10 @@ x-evilwaf-base: &evilwaf-base
   environment:
     - PYTHONUNBUFFERED=1
     - TERM=xterm-256color
+  # The proxy needs no Linux capability and must not gain one.
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
 
 services:
   # Interactive TUI proxy.

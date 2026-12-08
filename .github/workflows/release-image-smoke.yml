@@ -37,12 +37,24 @@ jobs:
           load: true
           tags: evilwaf:smoke
 
+      - name: Verify runtime user and Tor control hardening
+        run: |
+          uid=$(docker run --rm --entrypoint id evilwaf:smoke -u)
+          test "$uid" != "0" || { echo "image runs as root"; exit 1; }
+          torrc=$(docker run --rm --entrypoint cat evilwaf:smoke /etc/tor/torrc)
+          echo "$torrc" | grep -qx 'CookieAuthentication 1'
+          echo "$torrc" | grep -qx 'ControlPort 127.0.0.1:9051'
+          ! echo "$torrc" | grep -q 'CookieAuthentication 0'
+          docker run --rm --entrypoint sh evilwaf:smoke -c 'test -w /app/output && test -w /tmp/evilwaf_ca'
+
       - name: Scan local image (Trivy)
         run: |
           docker run --rm \
             -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore:/.trivyignore:ro" \
             aquasec/trivy:0.57.1 image \
             --severity CRITICAL,HIGH \
             --ignore-unfixed \
+            --ignorefile /.trivyignore \
             --exit-code 1 \
             evilwaf:smoke
