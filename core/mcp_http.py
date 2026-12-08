@@ -43,6 +43,13 @@ MAX_CONNECTIONS = 32
 MAX_SSE_STREAMS = 8
 REQUEST_TIMEOUT = 30.0
 SSE_MAX_SECONDS = 3600.0
+# Single-owner semantics. The wrapped EvilWAFMCPServer keeps one set of proxy
+# sessions and hunts, so exactly one client may own it at a time. The owner is
+# identified by an unguessable id issued at ``initialize``; an owner that goes
+# silent (no requests, no open stream) is evicted after this idle period so a
+# crashed client cannot lock the server forever.
+SESSION_HEADER = "Mcp-Session-Id"
+SESSION_IDLE_SECONDS = 1800.0
 
 
 def is_loopback(host: str) -> bool:
@@ -169,6 +176,17 @@ class _Handler(BaseHTTPRequestHandler):
         host = urlsplit(origin).hostname or ""
         return bool(host) and is_loopback(host) and not allowed
 
+    def _owner_check(self) -> bool:
+        """Require the caller to present the owning session id."""
+        presented = self.headers.get(SESSION_HEADER)
+        if not presented:
+            self._reject(400, f"{SESSION_HEADER} header is required")
+            return False
+        if not self.server.owns(presented):  # type: ignore[attr-defined]
+            self._reject(404, "unknown or expired session")
+            return False
+        return True
+
     def _wrong_path(self) -> bool:
         if urlsplit(self.path).path.rstrip("/") in ("", MCP_PATH):
             return False
@@ -221,6 +239,19 @@ class _Handler(BaseHTTPRequestHandler):
             )
             return
 
+        new_session: Optional[str] = None
+        if message.get("method") == "initialize":
+            presented = self.headers.get(SESSION_HEADER)
+            if presented and self.server.owns(presented):  # type: ignore[attr-defined]
+                new_session = presented
+            else:
+                new_session = self.server.claim()  # type: ignore[attr-defined]
+                if new_session is None:
+                    self._reject(409, "another client owns this server")
+                    return
+        elif not self._owner_check():
+            return
+
         response = self.server.mcp.handle_message(message)  # type: ignore[attr-defined]
         if response is None:
             # A notification: acknowledged with no body, per JSON-RPC.
@@ -228,7 +259,8 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        self._respond_json(response)
+        extra = {SESSION_HEADER: new_session} if new_session else None
+        self._respond_json(response, extra)
 
     def _read_body(self, length: int) -> bytes:
         """Read exactly ``length`` bytes inside one overall deadline.
@@ -249,9 +281,13 @@ class _Handler(BaseHTTPRequestHandler):
             remaining -= len(chunk)
         return b"".join(chunks)
 
-    def _respond_json(self, payload: Dict[str, Any]) -> None:
+    def _respond_json(
+        self, payload: Dict[str, Any], headers: Optional[Dict[str, str]] = None
+    ) -> None:
         body = json.dumps(payload, default=str).encode()
         self.send_response(200)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -263,6 +299,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if "text/event-stream" not in self.headers.get("Accept", ""):
             self._reject(406, "GET requires Accept: text/event-stream")
+            return
+        if not self._owner_check():
             return
 
         stream = self.server.hub.subscribe(  # type: ignore[attr-defined]
@@ -303,7 +341,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         if self._wrong_path() or not self._authorized():
             return
-        closed = self.server.mcp.close()  # type: ignore[attr-defined]
+        if not self._owner_check():
+            return
+        closed = self.server.end_session()  # type: ignore[attr-defined]
         self._respond_json({"closed": closed})
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -325,6 +365,7 @@ class MCPHTTPServer(ThreadingHTTPServer):
         max_streams: int = MAX_SSE_STREAMS,
         request_timeout: float = REQUEST_TIMEOUT,
         sse_max_seconds: float = SSE_MAX_SECONDS,
+        session_idle_seconds: float = SESSION_IDLE_SECONDS,
     ) -> None:
         super().__init__(address, _Handler)
         self.max_streams = max_streams
@@ -335,6 +376,48 @@ class MCPHTTPServer(ThreadingHTTPServer):
         self.token = token
         self.hub = hub
         self.allowed_origins = allowed_origins
+        self.session_idle_seconds = session_idle_seconds
+        self._owner: Optional[str] = None
+        self._owner_seen = 0.0
+        self._owner_lock = threading.Lock()
+
+    # ------------------------------------------------------------ ownership
+    def _owner_expired(self) -> bool:
+        # An open notification stream is activity: the client is listening.
+        if self.hub.stream_count:
+            return False
+        return time.monotonic() - self._owner_seen > self.session_idle_seconds
+
+    def claim(self) -> Optional[str]:
+        """Become the owner, or ``None`` if a live owner already holds it."""
+        with self._owner_lock:
+            if self._owner is not None and not self._owner_expired():
+                return None
+            evicted = self._owner is not None
+            self._owner = secrets.token_urlsafe(24)
+            self._owner_seen = time.monotonic()
+            new = self._owner
+        if evicted:
+            # The previous owner's proxies and hunts must not outlive it.
+            self.mcp.close()
+        return new
+
+    def owns(self, session_id: str) -> bool:
+        with self._owner_lock:
+            if self._owner is None or not secrets.compare_digest(
+                session_id, self._owner
+            ):
+                return False
+            if self._owner_expired():
+                return False
+            self._owner_seen = time.monotonic()
+            return True
+
+    def end_session(self) -> Any:
+        with self._owner_lock:
+            self._owner = None
+        self.hub.close()
+        return self.mcp.close()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         # One worker thread per connection, so the connection budget is the

@@ -191,9 +191,23 @@ python3 -m core.mcp_server --transport http --host 127.0.0.1 --port 8765
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `POST` | `/mcp` | One JSON-RPC request, one JSON response. A notification returns `202` with no body. |
+| `POST` | `/mcp` | One JSON-RPC request, one JSON response. A notification returns `202` with no body. `initialize` returns an `Mcp-Session-Id` header. |
 | `GET` | `/mcp` | SSE stream of server-initiated notifications, including `origin_hunt` progress. Requires `Accept: text/event-stream`. |
-| `DELETE` | `/mcp` | Close every proxy session. |
+| `DELETE` | `/mcp` | End the owning session: close its proxy sessions and release the server. |
+
+**Single-owner semantics.** One server instance holds one set of proxy
+sessions and hunts, so exactly one client owns it at a time.
+
+- `initialize` claims the server and returns an unguessable `Mcp-Session-Id`.
+  Every later `POST`, `GET` and `DELETE` must send it: `400` if missing, `404`
+  if unknown or expired.
+- A second client's `initialize` gets `409` while the owner is live. It cannot
+  read the owner's notifications or delete its session.
+- An owner that sends nothing and holds no open stream for 30 minutes is
+  evicted; its proxies and hunts are closed and the server can be claimed
+  again. `DELETE` releases it immediately.
+- The bearer token still gates every request; the session id is an additional
+  ownership check, not a replacement.
 
 `EvilWAFMCPServer.handle_message` is reused unchanged — it was already
 transport-free — so the tool, resource and prompt surface is identical on

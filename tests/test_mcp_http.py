@@ -127,6 +127,7 @@ class HTTPTransportTest(unittest.TestCase):
         self.server, self.token = mh.build_http_server(
             "127.0.0.1", 0, TargetScope([IN_SCOPE]), token="t0ken"
         )
+        self.sid = self.server.claim()
         host, port = self.server.server_address[0], self.server.server_address[1]
         self.base = f"http://{host}:{port}{mh.MCP_PATH}"
         self.root = f"http://{host}:{port}"
@@ -159,7 +160,10 @@ class HTTPTransportTest(unittest.TestCase):
 
     @property
     def _auth(self):
-        return {"Authorization": f"Bearer {self.token}"}
+        return {
+            "Authorization": f"Bearer {self.token}",
+            mh.SESSION_HEADER: self.sid,
+        }
 
     # ------------------------------------------------------------- auth
     def test_a_request_without_a_token_is_refused(self):
@@ -597,6 +601,7 @@ class SSEDisconnectTest(unittest.TestCase):
         handler.headers = {
             "Authorization": "Bearer " + server.token,
             "Accept": "text/event-stream",
+            mh.SESSION_HEADER: server.claim(),
         }
         handler.send_response = mock.Mock()
         handler.send_header = mock.Mock()
