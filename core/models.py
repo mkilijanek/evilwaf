@@ -43,6 +43,7 @@ class InterceptedResponse:
     tls_version: Optional[str] = None
     http_version: str = "1.1"
     raw_headers: List[Tuple[str, str]] = field(default_factory=list)
+    transport_error: Optional[str] = None
     body_truncated: bool = False
 
 
@@ -71,6 +72,45 @@ def header_pairs(
         if k.lower() not in kept:
             pairs.append((k, v))
     return pairs
+
+
+# Status codes that are evidence of an active block. 5xx is deliberately not
+# here: it can be the origin failing, a CDN failing, or a block page, and the
+# status alone cannot tell them apart.
+WAF_BLOCK_STATUSES = frozenset({403, 406, 407, 409, 418, 429})
+UNCERTAIN_STATUSES = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526})
+
+OUTCOME_PASSED = "passed"
+OUTCOME_BLOCKED = "blocked"
+OUTCOME_UNCERTAIN = "uncertain"
+OUTCOME_HTTP_ERROR = "http_error"
+OUTCOME_TRANSPORT_ERROR = "transport_error"
+
+
+def classify_outcome(response: "InterceptedResponse") -> str:
+    """What a response is evidence of. Exactly one of:
+
+    ``transport_error``  no HTTP response from the origin (connect/TLS/read
+                         failure, or a status the proxy made up). Says nothing
+                         about the WAF.
+    ``passed``           2xx/3xx.
+    ``blocked``          a status that signals an active block (403, 406, 407,
+                         409, 418, 429).
+    ``uncertain``        gateway or server errors (500, 502-504, 520-526): a
+                         block, an origin failure and a CDN failure all look
+                         alike, so none is claimed.
+    ``http_error``       any other status (other 4xx, 1xx).
+    """
+    status = response.status_code
+    if response.transport_error or status == 0:
+        return OUTCOME_TRANSPORT_ERROR
+    if 200 <= status < 400:
+        return OUTCOME_PASSED
+    if status in WAF_BLOCK_STATUSES:
+        return OUTCOME_BLOCKED
+    if status in UNCERTAIN_STATUSES:
+        return OUTCOME_UNCERTAIN
+    return OUTCOME_HTTP_ERROR
 
 
 class AmbiguousFraming(ValueError):
@@ -129,6 +169,7 @@ class ProxyRecord:
     total_time: float = 0.0
     intercepted_https: bool = False
     decryption_successful: bool = False
+    outcome: str = ""
 
 
 @dataclass
