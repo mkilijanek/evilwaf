@@ -410,6 +410,13 @@ class H2Connection:
         except (ssl.SSLError, OSError) as exc:
             self._mark_closed(type(exc).__name__)
             return []
+        except h2.exceptions.ProtocolError as exc:
+            # A malformed frame must end the connection visibly: letting it
+            # escape kills the reader thread without a sentinel and the pumps
+            # then wait on their queues until the join timeout.
+            self._mark_closed(type(exc).__name__)
+            self._flush(wait=False)
+            return []
 
     def send_headers(self, stream_id: int, headers: list, end_stream: bool = False):
         with self._cond:
@@ -989,10 +996,20 @@ class H2SessionHandler:
         client_q = start_reader(client_h2)
         server_q = start_reader(server_h2)
 
+        def stop_all():
+            # A closed side cannot deliver or accept anything, so the other
+            # pump would only wait out its read timeout. Closing both wakes it.
+            for conn in (client_h2, server_h2):
+                conn.close()
+                with contextlib.suppress(OSError):
+                    conn.sock.shutdown(socket.SHUT_RDWR)
+
         def pump_client():
             while True:
                 events = client_q.get()
                 if not events:
+                    if getattr(client_h2, "closed", False):
+                        stop_all()
                     break
                 for ev in events:
                     if isinstance(ev, h2.events.RequestReceived):
@@ -1038,6 +1055,8 @@ class H2SessionHandler:
             while True:
                 events = server_q.get()
                 if not events:
+                    if getattr(server_h2, "closed", False):
+                        stop_all()
                     break
                 for ev in events:
                     if isinstance(ev, h2.events.ResponseReceived):
