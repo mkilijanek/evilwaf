@@ -512,6 +512,10 @@ MAX_HEADER_BYTES = 64 * 1024
 MAX_MESSAGE_BODY = 32 * 1024 * 1024
 
 
+class TruncatedMessage(ValueError):
+    """The peer stopped sending before the framed body was complete."""
+
+
 class MessageTooLarge(ValueError):
     """An HTTP/1 message exceeded its header or body byte budget."""
 
@@ -527,7 +531,16 @@ class H1Parser:
     )
 
     @classmethod
-    def read_message(cls, sock, timeout: float = 30.0) -> Tuple[bytes, bytes]:
+    def read_message(
+        cls, sock, timeout: float = 30.0, *, response_to: Optional[str] = None
+    ) -> Tuple[bytes, bytes]:
+        """Read one HTTP/1 message: ``(raw_headers, body)``.
+
+        Pass ``response_to`` (the request method) when reading a response so a
+        body with no length and no chunking is read until the peer closes.
+        Raises :class:`TruncatedMessage` when a declared or chunked body is cut
+        short, instead of returning a partial body as if it were complete.
+        """
         sock.settimeout(timeout)
         raw = b""
         try:
@@ -564,49 +577,86 @@ class H1Parser:
         cl_str = hdrs.get("content-length", "")
         te = hdrs.get("transfer-encoding", "").lower()
 
-        if cl_str.strip().isdigit():
-            total = int(cl_str.strip())
+        cl = cl_str.strip()
+        if cl:
+            total = int(cl)
             if total > MAX_MESSAGE_BODY:
                 raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
             remaining = total - len(body)
             while remaining > 0:
                 try:
                     chunk = sock.recv(min(remaining, 8192))
-                    if not chunk:
-                        break
-                    body += chunk
-                    remaining -= len(chunk)
-                except (socket.timeout, ssl.SSLError, OSError):
-                    break
+                except (socket.timeout, ssl.SSLError, OSError) as exc:
+                    raise TruncatedMessage(
+                        f"body cut short: {total - remaining} of {total} bytes"
+                    ) from exc
+                if not chunk:
+                    raise TruncatedMessage(
+                        f"body cut short: {total - remaining} of {total} bytes"
+                    )
+                body += chunk
+                remaining -= len(chunk)
 
         elif "chunked" in te:
             body = cls._read_chunked(sock, body)
 
+        elif response_to is not None and cls._body_runs_to_close(headers_raw, response_to):
+            body = cls._read_until_close(sock, body)
+
         return headers_raw, body
+
+    @classmethod
+    def _body_runs_to_close(cls, headers_raw: bytes, request_method: str) -> bool:
+        if request_method.upper() == "HEAD":
+            return False
+        pr = cls.parse_response_line(headers_raw)
+        if not pr:
+            return False
+        status = pr[1]
+        return not (100 <= status < 200 or status in (204, 304))
+
+    @classmethod
+    def _read_until_close(cls, sock, already_read: bytes) -> bytes:
+        parts = [already_read]
+        size = len(already_read)
+        while True:
+            try:
+                chunk = sock.recv(65536)
+            except (socket.timeout, ssl.SSLError, OSError) as exc:
+                raise TruncatedMessage("close-delimited body cut short") from exc
+            if not chunk:
+                return b"".join(parts)
+            parts.append(chunk)
+            size += len(chunk)
+            if size > MAX_MESSAGE_BODY:
+                raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
 
     @classmethod
     def _read_chunked(cls, sock, already_read: bytes) -> bytes:
         buf = already_read
         body = b""
         sock.settimeout(15.0)
+
+        def more(n: int) -> bytes:
+            try:
+                data = sock.recv(n)
+            except (socket.timeout, OSError) as exc:
+                raise TruncatedMessage("chunked body cut short") from exc
+            if not data:
+                raise TruncatedMessage("chunked body cut short")
+            return data
+
         while True:
             while b"\r\n" not in buf:
-                try:
-                    more = sock.recv(512)
-                    if not more:
-                        return body
-                    buf += more
-                except (socket.timeout, OSError):
-                    return body
+                buf += more(512)
 
             nl = buf.index(b"\r\n")
             size_line = buf[:nl].split(b";")[0].strip()
             buf = buf[nl + 2:]
 
-            try:
-                sz = int(size_line, 16)
-            except ValueError:
-                return body
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_line):
+                raise TruncatedMessage(f"invalid chunk size {size_line[:20]!r}")
+            sz = int(size_line, 16)
 
             if sz == 0:
                 return body
@@ -615,13 +665,7 @@ class H1Parser:
                 raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
 
             while len(buf) < sz + 2:
-                try:
-                    more = sock.recv(min(sz - len(buf) + 2, 8192))
-                    if not more:
-                        return body
-                    buf += more
-                except (socket.timeout, OSError):
-                    return body
+                buf += more(min(sz - len(buf) + 2, 8192))
 
             body += buf[:sz]
             buf = buf[sz + 2:]
@@ -657,7 +701,9 @@ class H1Parser:
             return True
         if len(lengths) > 1:
             return True
-        return any(not v.isdigit() for v in lengths)
+        # str.isdigit() accepts characters int() rejects ("\u00b2"), so insist
+        # on plain ASCII digits.
+        return any(not (v.isascii() and v.isdigit()) for v in lengths)
 
     @classmethod
     def parse_request_line(cls, raw: bytes) -> Optional[Tuple[str, str, str]]:
@@ -1120,7 +1166,7 @@ class H2SessionHandler:
         while True:
             try:
                 req_headers_raw, req_body = H1Parser.read_message(self.client_tls, timeout=30)
-            except MessageTooLarge:
+            except (MessageTooLarge, TruncatedMessage):
                 break
             if not req_headers_raw:
                 break
@@ -1161,8 +1207,10 @@ class H2SessionHandler:
                 break
 
             try:
-                resp_headers_raw, resp_body = H1Parser.read_message(self.server_tls, timeout=30)
-            except MessageTooLarge:
+                resp_headers_raw, resp_body = H1Parser.read_message(
+                    self.server_tls, timeout=30, response_to=req.method
+                )
+            except (MessageTooLarge, TruncatedMessage):
                 break
             if not resp_headers_raw:
                 break
@@ -1187,7 +1235,9 @@ class H2SessionHandler:
                     time.sleep(decision.delay)
                 try:
                     self.server_tls.sendall(raw_to_send)
-                    rh2, rb2 = H1Parser.read_message(self.server_tls, timeout=30)
+                    rh2, rb2 = H1Parser.read_message(
+                        self.server_tls, timeout=30, response_to=req.method
+                    )
                     if rh2:
                         pr2 = H1Parser.parse_response_line(rh2)
                         if pr2:
@@ -1385,7 +1435,9 @@ class Interceptor:
                 sock = ctx.wrap_socket(sock, server_hostname=host)
 
             sock.sendall(H1Parser.build_request(req))
-            resp_headers_raw, resp_body = H1Parser.read_message(sock, timeout=30)
+            resp_headers_raw, resp_body = H1Parser.read_message(
+                sock, timeout=30, response_to=req.method
+            )
 
             if resp_headers_raw:
                 pr = H1Parser.parse_response_line(resp_headers_raw)
