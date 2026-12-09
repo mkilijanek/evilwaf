@@ -39,10 +39,23 @@ class DestinationDenied(Exception):
     """Raised when a destination is outside the authorized policy."""
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+# Python reports these as global although they are not routable (deprecated
+# IPv4-compatible space) or are site-local (deprecated, still honoured by
+# some stacks).
+_NEVER_GLOBAL = (ipaddress.ip_network("::/96"), ipaddress.ip_network("fec0::/10"))
+
+
 def _is_global(addr: Any) -> bool:
-    mapped = getattr(addr, "ipv4_mapped", None)
-    if mapped is not None:
-        addr = mapped
+    if isinstance(addr, ipaddress.IPv6Address):
+        if any(addr in net for net in _NEVER_GLOBAL):
+            return False
+        # An IPv6 address can wrap an IPv4 one (mapped, NAT64): judge the
+        # address that will actually be reached.
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in _NAT64:
+            addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
     return bool(addr.is_global) and not addr.is_multicast
 
 

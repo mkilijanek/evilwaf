@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `request_send`/`request_replay` accept only http(s) targets; `ftp://` and `file://`
+  used to be opened directly by urllib, bypassing the proxy and the destination
+  policy (#189).
+- `DestinationPolicy` no longer treats NAT64 (`64:ff9b::/96`), IPv4-compatible
+  (`::/96`) and site-local (`fec0::/10`) addresses as public (#193).
+- Redaction: deeply nested JSON bodies are dropped instead of raising
+  `RecursionError` out of the capture path (#201); `pass`, `passcode`,
+  `passphrase`, `pw`, `ssn`, `bearer` and `access_key` names are redacted (#202).
 - Upstream proxy liveness fails closed (#166). When none of the configured proxies answers a connection through to the probe target, `ProxyRotator` raises instead of keeping the unverified list. The target is `check.torproject.org:443` by default; `EVILWAF_PROXY_PROBE=host:port` (or `probe_target=`) changes it and `off` skips the probe. Proxies are probed concurrently.
 - Tor control hardening (#167). The control password is sent only to a port that answers `PROTOCOLINFO` like Tor, so another local listener on 9051-9069 never receives it; port and proxy probing is concurrent (start-up was up to ~100 s with Tor absent); rotation is serialised so concurrent callers cannot skip the rate limit, and the shared counters are read under the lock.
 - `--tor-password-file` and `EVILWAF_TOR_PASSWORD` supply the Tor control password without exposing it in `ps` (#168). `--tor-password` still works but warns; a group/world-readable password file warns too.

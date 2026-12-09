@@ -49,6 +49,15 @@ _EXACT = frozenset(
         "csrf",
         "xsrf",
         "x-api-key",
+        "pass",
+        "passcode",
+        "passphrase",
+        "pw",
+        "ssn",
+        "bearer",
+        "access_key",
+        "access-key",
+        "accesskey",
     }
 )
 # Headers whose value is a URL that can carry a token in its query or fragment
@@ -200,7 +209,7 @@ class RedactionPolicy:
                 return json.dumps(
                     self._json(json.loads(body)), separators=(",", ":")
                 ).encode("utf-8")
-        except (UnicodeDecodeError, ValueError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
             # Looked structured but is not: nothing can be redacted by name,
             # and keeping it risks leaking, so drop it.
             return b""
