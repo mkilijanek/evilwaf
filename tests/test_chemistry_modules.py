@@ -85,6 +85,22 @@ class ChemistryModulesTest(unittest.TestCase):
             self.assertIn("proxies", r.per_request_proxy())
             self.assertIn("available_proxies", r.get_stats())
 
+    def test_invalid_proxy_urls_fail_closed_instead_of_going_direct(self):
+        for urls in (
+            ["socks6://127.0.0.1:1080"],
+            ["ftp://127.0.0.1:21", "socks5://"],
+            ["socks5://127.0.0.1:1080", "socks6://typo:1"],
+        ):
+            with self.subTest(urls=urls), mock.patch.object(
+                p.ProxyRotator, "_probe_proxies", return_value=[]
+            ):
+                with self.assertRaises(ValueError) as ctx:
+                    p.ProxyRotator(urls)
+                self.assertIn("invalid upstream proxy URL", str(ctx.exception))
+        with mock.patch.object(p.ProxyRotator, "_probe_proxies", return_value=[]):
+            self.assertEqual(len(p.ProxyRotator.validate(["socks5://127.0.0.1:1080"])), 1)
+            self.assertEqual(p.ProxyRotator([])._proxies, [])
+
     def test_proxy_rotator_probe_and_fallback_paths(self):
         r = p.ProxyRotator.__new__(p.ProxyRotator)
         r._proxies = [{"type": 1, "addr": "127.0.0.1", "port": 9050, "url": "socks5://127.0.0.1:9050"}]
@@ -106,12 +122,13 @@ class ChemistryModulesTest(unittest.TestCase):
             self.assertTrue(cc.called)
         self.assertEqual(p.ProxyRotator.get_proxy_dict(r), {})
         self.assertIn("proxies", p.ProxyRotator.per_request_proxy(r))
-        parsed_default = p.ProxyRotator._parse_proxy_url(r, "://bad")
+        parsed_default = p.ProxyRotator._parse_proxy_url("//proxy.example:1080")
         self.assertIsNotNone(parsed_default)
         self.assertEqual(parsed_default["scheme"], "socks5")
-        self.assertIsNone(p.ProxyRotator._parse_proxy_url(r, "gopher://x"))
+        self.assertIsNone(p.ProxyRotator._parse_proxy_url("://bad"))
+        self.assertIsNone(p.ProxyRotator._parse_proxy_url("gopher://x"))
         with mock.patch.object(p, "urlparse", side_effect=Exception("x")):
-            self.assertIsNone(p.ProxyRotator._parse_proxy_url(r, "http://x"))
+            self.assertIsNone(p.ProxyRotator._parse_proxy_url("http://x"))
 
     def test_proxy_rotator_post_init_prefers_alive(self):
         with mock.patch.object(p.ProxyRotator, "_probe_proxies", return_value=[{"url": "http://alive", "type": 3, "addr": "a", "port": 1}]):

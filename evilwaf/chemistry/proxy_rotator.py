@@ -25,20 +25,39 @@ class ProxyRotator:
         "https": socks.HTTP,
     }
 
+    @classmethod
+    def validate(cls, urls: List[str]) -> List[Dict]:
+        """Parse every URL or raise; never silently drop one.
+
+        A dropped proxy that leaves the list empty makes ``create_connection``
+        connect directly, exposing the real address the user meant to hide.
+        """
+        parsed = [(u, cls._parse_proxy_url(u)) for u in urls]
+        bad = [u for u, p in parsed if p is None]
+        if bad:
+            raise ValueError(
+                "invalid upstream proxy URL(s): "
+                + ", ".join(repr(u) for u in bad)
+                + " (supported schemes: "
+                + ", ".join(sorted(cls.SCHEME_MAP))
+                + ")"
+            )
+        return [p for _, p in parsed if p is not None]
+
     def __post_init__(self):
         self._lock = threading.Lock()
-        parsed = [self._parse_proxy_url(u) for u in self.proxy_urls]
-        self._proxies = [p for p in parsed if p is not None]
+        self._proxies = self.validate(self.proxy_urls)
         alive = self._probe_proxies()
         if alive:
             self._proxies = alive
 
-    def _parse_proxy_url(self, url: str) -> Optional[Dict]:
+    @classmethod
+    def _parse_proxy_url(cls, url: str) -> Optional[Dict]:
         try:
             p = urlparse(url)
             scheme = (p.scheme or "socks5").lower()
-            proxy_type = self.SCHEME_MAP.get(scheme)
-            if proxy_type is None:
+            proxy_type = cls.SCHEME_MAP.get(scheme)
+            if proxy_type is None or not p.hostname:
                 return None
             port = p.port or (1080 if scheme.startswith("socks") else 8080)
             return {
