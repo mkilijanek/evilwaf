@@ -45,30 +45,30 @@ class TorPasswordResolutionTest(unittest.TestCase):
 
     def test_cli_value_works_but_warns_about_ps_visibility(self):
         self.assertEqual(cli.resolve_tor_password("hunter2", None, env={}), "hunter2")
-        warnings = cli.tor_password_warnings("hunter2", None, env={})
+        warnings = cli.tor_password_warnings(True, None, env={})
         self.assertEqual(len(warnings), 1)
         self.assertIn("visible", warnings[0])
         self.assertNotIn("hunter2", warnings[0])
 
     def test_no_password_means_no_warning(self):
         self.assertEqual(cli.resolve_tor_password("", None, env={}), "")
-        self.assertEqual(cli.tor_password_warnings("", None, env={}), [])
+        self.assertEqual(cli.tor_password_warnings(False, None, env={}), [])
 
     def test_environment_beats_cli_without_warning(self):
         env = {cli.TOR_PASSWORD_ENV: "from-env"}
         self.assertEqual(cli.resolve_tor_password("cli", None, env=env), "from-env")
-        self.assertEqual(cli.tor_password_warnings("cli", None, env=env), [])
+        self.assertEqual(cli.tor_password_warnings(True, None, env=env), [])
 
     def test_file_beats_env_and_cli_and_strips_only_the_newline(self):
         path = self.pwfile("  spaced pw \n")
         env = {cli.TOR_PASSWORD_ENV: "env"}
         self.assertEqual(cli.resolve_tor_password("cli", path, env=env), "  spaced pw ")
-        self.assertEqual(cli.tor_password_warnings("cli", path, env=env), [])
+        self.assertEqual(cli.tor_password_warnings(True, path, env=env), [])
 
     def test_group_readable_file_warns(self):
         path = self.pwfile("pw\n", mode=0o644)
         self.assertEqual(cli.resolve_tor_password("", path, env={}), "pw")
-        warnings = cli.tor_password_warnings("", path, env={})
+        warnings = cli.tor_password_warnings(False, path, env={})
         self.assertTrue(any("chmod 600" in w for w in warnings))
 
     def test_missing_file_raises(self):

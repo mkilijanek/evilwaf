@@ -9,7 +9,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
 
 import requests
@@ -851,21 +851,20 @@ def resolve_tor_password(
 
 
 def tor_password_warnings(
-    cli_value: str, file_path: Optional[str], env: Optional[Dict[str, str]] = None
+    cli_form_used: bool, file_path: Optional[str], env: Optional[Dict[str, str]] = None
 ) -> List[str]:
     """Advice about how the password was supplied.
 
-    Kept separate from ``resolve_tor_password`` and deliberately given no
-    access to the password's *value* beyond whether the CLI form was used, so
-    nothing printed here can contain it. ``--tor-password`` is the one form
-    visible to other users in ``ps`` and ``/proc/<pid>/cmdline``.
+    Takes only whether ``--tor-password`` was used, never its value, so nothing
+    printed here can contain the password. That flag is the one form visible
+    to other users in ``ps`` and ``/proc/<pid>/cmdline``.
     """
     env = os.environ if env is None else env
     if file_path:
         if os.name == "posix" and os.stat(file_path).st_mode & 0o077:
             return [f"{file_path} is readable by other users; run chmod 600 on it"]
         return []
-    if not env.get(TOR_PASSWORD_ENV) and cli_value:
+    if not env.get(TOR_PASSWORD_ENV) and cli_form_used:
         return [
             "--tor-password is visible to other users in `ps`; prefer "
             f"--tor-password-file or {TOR_PASSWORD_ENV}"
@@ -947,7 +946,9 @@ def main():
 
     try:
         tor_password = resolve_tor_password(args.tor_password, args.tor_password_file)
-        password_advice = tor_password_warnings(args.tor_password, args.tor_password_file)
+        password_advice = tor_password_warnings(
+            bool(args.tor_password), args.tor_password_file
+        )
     except OSError as exc:
         print(f"[!] Cannot read --tor-password-file: {exc}")
         sys.exit(1)
