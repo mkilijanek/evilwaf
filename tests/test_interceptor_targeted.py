@@ -572,11 +572,25 @@ class InterceptorTargetedTest(unittest.TestCase):
             def read(self, _):
                 raise Exception("x")
         hparse.rfile = BadRead()
-        parsed = hparse._parse_request()
-        self.assertEqual((parsed.port, parsed.body), (81, b""))
+        # A body that cannot be read is an error, not an empty body.
+        with self.assertRaises(Exception):
+            hparse._parse_request()
         hparse.headers = {"Host": "example.com:abc", "Content-Length": "1"}
         with self.assertRaises(i.AuthorityError):
             hparse._parse_request()
+
+        for exc, code in (
+            (i.MessageTooLarge("big"), 413),
+            (i.TruncatedMessage("short"), 400),
+        ):
+            hbody = hcls.__new__(hcls)
+            hbody.send_error = mock.Mock()
+            hbody._parse_request = mock.Mock(side_effect=exc)
+            hbody._dispatch()
+            self.assertEqual(hbody.send_error.call_args.args[0], code)
+            self.assertTrue(hbody.close_connection)
+            hbody.send_error = mock.Mock(side_effect=Exception("x"))
+            hbody._dispatch()
 
         hdisp = hcls.__new__(hcls)
         hdisp.send_error = mock.Mock(side_effect=Exception("x"))

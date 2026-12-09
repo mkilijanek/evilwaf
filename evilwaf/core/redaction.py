@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -50,6 +51,12 @@ _EXACT = frozenset(
         "x-api-key",
     }
 )
+# Headers whose value is a URL that can carry a token in its query or fragment
+# (OAuth redirects, password-reset links), whatever the header name.
+_URL_HEADERS = frozenset({"referer", "location", "content-location", "origin"})
+_BOUNDARY = re.compile(r'boundary=(?:"([^"]+)"|([^;\s]+))', re.IGNORECASE)
+_PART_NAME = re.compile(r'(?<![A-Za-z-])name=(?:"([^"]*)"|([^;\s]+))', re.IGNORECASE)
+
 _SUBSTRINGS = (
     "token",
     "secret",
@@ -119,13 +126,28 @@ class RedactionPolicy:
         netloc = parts.netloc
         if "@" in netloc:
             netloc = f"{REDACTED}@{netloc.rsplit('@', 1)[1]}"
-        return urlunsplit(parts._replace(netloc=netloc, query=self.query(parts.query)))
+        fragment = (
+            self.query(parts.fragment) if "=" in parts.fragment else parts.fragment
+        )
+        return urlunsplit(
+            parts._replace(
+                netloc=netloc, query=self.query(parts.query), fragment=fragment
+            )
+        )
+
+    def header_value(self, name: str, value: str) -> str:
+        lowered = name.strip().lower()
+        if self.sensitive(lowered):
+            return REDACTED
+        if lowered in _URL_HEADERS:
+            return self.url(value)
+        return value
 
     def headers(self, headers: Mapping[str, str]) -> Dict[str, str]:
-        return {k: (REDACTED if self.sensitive(k) else v) for k, v in headers.items()}
+        return {k: self.header_value(k, v) for k, v in headers.items()}
 
     def pairs(self, pairs: List[Tuple[str, str]]) -> List[Tuple[str, str]]:
-        return [(k, REDACTED if self.sensitive(k) else v) for k, v in pairs]
+        return [(k, self.header_value(k, v)) for k, v in pairs]
 
     def mapping(self, values: Mapping[str, Any]) -> Dict[str, Any]:
         return {k: (REDACTED if self.sensitive(k) else v) for k, v in values.items()}
@@ -143,6 +165,26 @@ class RedactionPolicy:
             return [self._json(v) for v in value]
         return value
 
+    def _multipart(self, body: bytes, content_type: str) -> bytes:
+        match = _BOUNDARY.search(content_type)
+        if not match:
+            return b""
+        delimiter = b"--" + (match.group(1) or match.group(2)).encode("utf-8")
+        chunks = body.split(delimiter)
+        out = [chunks[0]]
+        for chunk in chunks[1:]:
+            head, sep, content = chunk.partition(b"\r\n\r\n")
+            if not sep:
+                # Closing "--" or an empty preamble: nothing to redact.
+                out.append(chunk)
+                continue
+            name = _PART_NAME.search(head.decode("utf-8", errors="replace"))
+            if name is None or self.sensitive(name.group(1) or name.group(2) or ""):
+                # An unnamed part cannot be judged by name; drop its content.
+                content = f"{REDACTED}\r\n".encode("utf-8")
+            out.append(head + sep + content)
+        return delimiter.join(out)
+
     def body(self, body: bytes, content_type: str) -> bytes:
         if self.mode == "minimal":
             return b""
@@ -152,6 +194,8 @@ class RedactionPolicy:
         try:
             if ctype == "application/x-www-form-urlencoded":
                 return self.query(body.decode("utf-8")).encode("utf-8")
+            if ctype == "multipart/form-data":
+                return self._multipart(body, content_type)
             if ctype == "application/json" or ctype.endswith("+json"):
                 return json.dumps(
                     self._json(json.loads(body)), separators=(",", ":")
