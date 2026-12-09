@@ -321,6 +321,10 @@ class H2FlowControlError(Exception):
     """A stream could not be forwarded: window never opened, or the peer closed."""
 
 
+class UpstreamGoAway(Exception):
+    """The origin sent GOAWAY while a stream was still in flight."""
+
+
 class H2Connection:
     """One side of an HTTP/2 connection, safe for a reader and several senders.
 
@@ -483,6 +487,13 @@ class H2Connection:
                     self._cond.wait(min(left, 0.5))
             if sent:
                 self._flush()
+
+    def send_trailers(self, stream_id: int, headers: list):
+        """Send a trailing HEADERS block, which also ends the stream."""
+        with self._cond:
+            self._ended.add(stream_id)
+            self.conn.send_headers(stream_id, headers, end_stream=True)
+        self._flush()
 
     def end_stream(self, stream_id: int):
         # h2 reports END_STREAM-on-HEADERS both as stream_ended on the header
@@ -1157,6 +1168,16 @@ class H2SessionHandler:
                         except Exception as exc:
                             fail_stream(sid, exc)
 
+                    elif isinstance(ev, h2.events.TrailersReceived):
+                        # Request trailers (e.g. gRPC) must reach the origin; the
+                        # StreamEnded that follows finds the stream already ended.
+                        try:
+                            server_h2.send_trailers(
+                                ev.stream_id, [(k, v) for k, v in ev.headers]
+                            )
+                        except Exception as exc:
+                            fail_stream(ev.stream_id, exc)
+
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
                         pending.mark_done(sid)
@@ -1207,6 +1228,15 @@ class H2SessionHandler:
                         except Exception as exc:
                             fail_stream(sid, exc)
 
+                    elif isinstance(ev, h2.events.TrailersReceived):
+                        # Response trailers (grpc-status!) must reach the client.
+                        try:
+                            client_h2.send_trailers(
+                                ev.stream_id, [(k, v) for k, v in ev.headers]
+                            )
+                        except Exception as exc:
+                            fail_stream(ev.stream_id, exc)
+
                     elif isinstance(ev, h2.events.StreamEnded):
                         sid = ev.stream_id
                         req_info = pending.pop(sid)
@@ -1229,6 +1259,18 @@ class H2SessionHandler:
                         client_h2.reset_stream(sid, _reset_code(ev))
 
                     elif isinstance(ev, h2.events.ConnectionTerminated):
+                        # h2 treats every frame after a GOAWAY as a protocol
+                        # error, so streams still in flight cannot be drained.
+                        # Fail them now, visibly: a stream above last_stream_id
+                        # was never processed (REFUSED_STREAM lets the client
+                        # retry it). Then close, instead of leaving the client
+                        # waiting until its own timeout.
+                        last = int(getattr(ev, "last_stream_id", 0) or 0)
+                        for sid in pending.ids():
+                            if sid > last:
+                                client_h2.reset_stream(sid, 7)
+                            fail_stream(sid, UpstreamGoAway())
+                        stop_all()
                         return
 
         t_client = threading.Thread(target=pump_client, daemon=True)
