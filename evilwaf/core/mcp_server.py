@@ -91,7 +91,6 @@ class ProxySession:
         "target",
         "target_host",
         "started_at",
-        "rate_limiter",
     )
 
     def __init__(
@@ -106,7 +105,6 @@ class ProxySession:
         self.target = target
         self.target_host = target_host
         self.started_at = time.time()
-        self.rate_limiter = RateLimiter()
 
     def describe(self) -> Dict[str, Any]:
         return {
@@ -120,6 +118,9 @@ class ProxySession:
 
 
 MAX_HUNTS = 4
+# waf_detect only needs headers plus enough body to match signatures; an
+# in-scope host answering with gigabytes must not exhaust memory.
+WAF_DETECT_MAX_BYTES = 1024 * 1024
 # How long close() waits, in total, for cancelled hunt threads to exit.
 HUNT_JOIN_TIMEOUT = 5.0
 
@@ -131,7 +132,7 @@ SEND_RATE_WINDOW = 60.0
 
 
 class RateLimiter:
-    """Fixed-window counter, one per proxy session."""
+    """Sliding-window counter; the server owns one shared by every session."""
 
     __slots__ = ("limit", "window", "_hits", "_lock")
 
@@ -397,6 +398,9 @@ class EvilWAFMCPServer:
         self._interceptor_factory = interceptor_factory
         self._sessions: "OrderedDict[str, ProxySession]" = OrderedDict()
         self._session_seq = 0
+        # One budget for the whole server: a per-session budget was reset by
+        # proxy_stop/proxy_start and multiplied by the number of sessions.
+        self._send_limiter = RateLimiter()
         self._hunts: "OrderedDict[str, HuntRun]" = OrderedDict()
         self._hunt_seq = 0
         self._notification_sink = notification_sink
@@ -1102,7 +1106,7 @@ class EvilWAFMCPServer:
             tool(
                 "technique_list",
                 "Enumerate the traffic-shaping techniques this build supports, "
-                "with the per-session request rate limit. Makes no network "
+                "with the server-wide request rate limit. Makes no network "
                 "requests.",
                 {},
                 [],
@@ -1114,7 +1118,7 @@ class EvilWAFMCPServer:
                 "the resulting record, so a payload can be probed and its "
                 "pass/block verdict read back without an external HTTP client. "
                 f"Rate limited to {SEND_RATE_LIMIT} requests per "
-                f"{SEND_RATE_WINDOW:g}s per session.",
+                f"{SEND_RATE_WINDOW:g}s across all sessions.",
                 {
                     "target": target_prop,
                     "session_id": session_prop,
@@ -1656,17 +1660,17 @@ class EvilWAFMCPServer:
             "rate_limit": {
                 "requests": SEND_RATE_LIMIT,
                 "window_seconds": SEND_RATE_WINDOW,
-                "scope": "per proxy session",
+                "scope": "server-wide (all sessions)",
             },
         }
 
     def _require_send_budget(self, session: ProxySession) -> int:
-        allowed, retry_after, remaining = session.rate_limiter.check_and_consume()
+        allowed, retry_after, remaining = self._send_limiter.check_and_consume()
         if not allowed:
             raise ToolError(
                 f"rate limit: {SEND_RATE_LIMIT} requests per "
-                f"{SEND_RATE_WINDOW:g}s per session exceeded for "
-                f"{session.session_id!r}; retry in {retry_after}s"
+                f"{SEND_RATE_WINDOW:g}s across all sessions exceeded "
+                f"(request via {session.session_id!r}); retry in {retry_after}s"
             )
         return remaining
 
@@ -1862,15 +1866,29 @@ class EvilWAFMCPServer:
         url = target if "//" in target else f"https://{target}"
         detector = WAFDetector()
         try:
-            response = self._policy.follow_redirects(requests.get, url, timeout=10)
+            response = self._policy.follow_redirects(
+                lambda u, **kw: requests.get(u, stream=True, **kw), url, timeout=10
+            )
         except DestinationDenied as exc:
             raise ToolError(f"authorization scope refused destination: {exc}") from exc
         except requests.RequestException as exc:
             _internal_error(exc, "waf_detect request")
             raise ToolError(f"request to {url} failed ({type(exc).__name__})") from exc
 
+        try:
+            raw = response.raw.read(WAF_DETECT_MAX_BYTES + 1, decode_content=True)
+        except Exception as exc:
+            _internal_error(exc, "waf_detect body read")
+            raw = b""
+        finally:
+            response.close()
+        truncated = len(raw) > WAF_DETECT_MAX_BYTES
+        body = raw[:WAF_DETECT_MAX_BYTES].decode(
+            response.encoding or "utf-8", errors="replace"
+        )
+
         found = detector.detect_all(
-            response_body=response.text,
+            response_body=body,
             headers=dict(response.headers),
             cookies={k: v for k, v in response.cookies.items()},
             status_code=response.status_code,
@@ -1880,6 +1898,7 @@ class EvilWAFMCPServer:
             "target_host": host,
             "url": url,
             "status_code": response.status_code,
+            "body_truncated": truncated,
             "wafs_detected": list(found),
             "waf_summary": ", ".join(found) if found else None,
             "signature_count": detector.get_signature_count(),
