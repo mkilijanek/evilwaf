@@ -15,7 +15,7 @@ class AuthorityError(ValueError):
     """A malformed ``host[:port]`` authority."""
 
 
-_BAD_CHARS = frozenset(" \t\r\n\x00/\\?#@")
+_BAD_CHARS = frozenset(" \t\r\n\x00/\\?#@*")
 
 
 def parse_authority(text: str, default_port: Optional[int] = None) -> Tuple[str, int]:

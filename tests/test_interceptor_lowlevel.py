@@ -65,6 +65,17 @@ class InterceptorLowLevelTest(unittest.TestCase):
             with mock.patch("shutil.rmtree", side_effect=Exception("x")):
                 ca.cleanup()
 
+    def test_wildcard_hostname_is_never_minted_or_cached(self):
+        with tempfile.TemporaryDirectory() as d:
+            ca = i.CertificateAuthority(ca_dir=d)
+            for name in ("*", "*.example.com", "a*b.example.com"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    ca.get_certificate_for_host(name)
+            self.assertEqual(ca.cert_cache, {})
+            first = ca.get_certificate_for_host("a.example.com")
+            second = ca.get_certificate_for_host("b.other.org")
+            self.assertNotEqual(first, second)
+
     def test_tls_server_context_fallback_cipher(self):
         with tempfile.TemporaryDirectory() as d:
             cert = os.path.join(d, "c.pem")
