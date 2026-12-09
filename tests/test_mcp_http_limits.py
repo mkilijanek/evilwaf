@@ -176,6 +176,28 @@ class OverallHeaderDeadlineTest(Base):
         self.assertTrue(closed, "server kept a connection that trickled its headers")
         self.assertLess(time.monotonic() - t0, 4)
 
+    @staticmethod
+    def _read_response(sock):
+        """Read one full HTTP response (status code, body) off a kept-alive socket."""
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return None
+            data += chunk
+        head, _, rest = data.partition(b"\r\n\r\n")
+        length = 0
+        for line in head.split(b"\r\n")[1:]:
+            name, _, value = line.partition(b":")
+            if name.strip().lower() == b"content-length":
+                length = int(value)
+        while len(rest) < length:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        return int(head.split(b" ")[1])
+
     def test_deadline_is_per_request_on_a_kept_alive_connection(self):
         self.start(request_timeout=1.5)
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
@@ -183,10 +205,7 @@ class OverallHeaderDeadlineTest(Base):
         for _ in range(3):
             time.sleep(0.8)
             s.sendall(self.head(f"Content-Length: {len(body)}\r\n\r\n") + body)
-            self.assertEqual(self.status(s), 200)
-            s.settimeout(5)
-            # drain the body so the next status line starts clean
-            s.recv(65536)
+            self.assertEqual(self._read_response(s), 200)
 
 
 class NonAsciiHeaderTest(Base):
