@@ -103,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool integration** — Any tool supporting `--proxy` now works with EvilWAF out of the box. No per-tool configuration required.
 
 ### Fixed
+- Invalid upstream proxy URLs fail closed (#165). `ProxyRotator` used to drop URLs with an unknown scheme or no host, and when none were left `create_connection` connected directly, sending the user's real address to the target with no error. `ProxyRotator.validate` now raises `ValueError` naming every rejected URL, the constructor uses it, and the CLI validates `--upstream-proxy` and `--proxy-file` entries and exits before any traffic. A proxy URL with no host (for example `socks5://`) is rejected too.
 - Memory leaks during long proxy sessions with many concurrent connections
 - Unicode handling in host headers during MITM handshake
 - Certificate cache overflow causing stale cert errors on high-volume scans

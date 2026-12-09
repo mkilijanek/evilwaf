@@ -20,6 +20,7 @@ from evilwaf.core.interceptor import (
     ProxyRecord,
     create_interceptor,
 )
+from evilwaf.chemistry.proxy_rotator import ProxyRotator
 from evilwaf.core.proxy_file import load_proxy_file
 from evilwaf.core.waf_detector import WAFDetector
 from evilwaf.chemistry.origin_server_ip import (
@@ -904,6 +905,12 @@ def main():
     if args.proxy_file:
         file_proxies = load_proxy_file(args.proxy_file)
         upstream_proxies = (upstream_proxies or []) + file_proxies
+    if upstream_proxies:
+        try:
+            ProxyRotator.validate(upstream_proxies)
+        except ValueError as exc:
+            print(f"[!] {exc}")
+            sys.exit(1)
 
     print("[*] EvilWAF v2.4")
     print(f"[*] Target : {args.target}")
