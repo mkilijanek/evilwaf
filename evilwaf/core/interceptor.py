@@ -226,6 +226,10 @@ class CertificateAuthority:
         return x509.SubjectAlternativeName(sans)
 
     def get_certificate_for_host(self, hostname: str) -> Tuple[str, str]:
+        # A cached "*" or "*.x" certificate would be returned for every later
+        # host by _asterisk_forms, so a wildcard name must never be minted.
+        if "*" in hostname:
+            raise ValueError(f"refusing to mint a certificate for {hostname!r}")
         with self.cache_lock:
             for form in self._asterisk_forms(hostname):
                 if form in self.cert_cache:
