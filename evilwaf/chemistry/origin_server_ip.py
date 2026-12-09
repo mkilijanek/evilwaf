@@ -397,11 +397,40 @@ def _is_waf_ip(ip: str, extra_ranges: Optional[list[str]] = None) -> tuple[bool,
         return False, WAFVendor.UNKNOWN
 
 
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _embedded_ipv4(addr: ipaddress._BaseAddress) -> list[ipaddress.IPv4Address]:
+    """IPv4 addresses a globally-routable IPv6 address carries (mapped, NAT64).
+
+    6to4 and Teredo space is already non-global, so it needs no unwrapping."""
+    if not isinstance(addr, ipaddress.IPv6Address):
+        return []
+    found: list[ipaddress.IPv4Address] = []
+    if addr.ipv4_mapped is not None:
+        found.append(addr.ipv4_mapped)
+    if addr in _NAT64:
+        found.append(ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF))
+    return found
+
+
 def _is_private_ip(ip: str) -> bool:
+    """True for anything that is not a globally routable address.
+
+    ``is_private`` alone misses shared address space (100.64.0.0/10, which
+    includes Alibaba's metadata address 100.100.100.200) and IPv6 forms that
+    wrap an internal IPv4 address (``::ffff:10.0.0.1``, NAT64, 6to4, Teredo).
+    Candidates come from third-party sources and from the target's own
+    responses, and are then connected to, so unparseable input counts as
+    private too.
+    """
     try:
-        return ipaddress.ip_address(ip).is_private
+        addr = ipaddress.ip_address(ip)
     except ValueError:
         return True
+    if addr.is_multicast or not addr.is_global:
+        return True
+    return any(v4.is_multicast or not v4.is_global for v4 in _embedded_ipv4(addr))
 
 
 def _extract_ips(text: str) -> list[str]:
@@ -606,6 +635,8 @@ class OriginVerifier:
         self.domain = domain
 
     def verify_cert(self, ip: str) -> bool:
+        if _is_private_ip(ip):
+            return False
         try:
             ctx = _hardened_tls_client_context()
             with ctx.wrap_socket(
@@ -623,6 +654,8 @@ class OriginVerifier:
         return False
 
     def verify_http(self, ip: str) -> bool:
+        if _is_private_ip(ip):
+            return False
         for port, use_ssl in [(443, True), (80, False)]:
             try:
                 if use_ssl:
@@ -1137,9 +1170,9 @@ class GitHubLeakScanner:
                 continue
             for ip in self._extract_from_code(resp):
                 try:
-                    addr = ipaddress.ip_address(ip)
+                    ipaddress.ip_address(ip)  # ValueError: not an address
                     is_waf, _ = _is_waf_ip(ip)
-                    if not addr.is_private and not is_waf:
+                    if not _is_private_ip(ip) and not is_waf:
                         results.append(OriginResult(
                             ip=ip,
                             source="github_leak:code_search",
@@ -1369,7 +1402,7 @@ class ASNRangeScanner:
         ips: list[str] = []
         try:
             net = ipaddress.ip_network(prefix, strict=False)
-            if net.num_addresses > 65536:
+            if net.num_addresses > 65536 or _is_private_ip(str(net.network_address)):
                 return ips
             for addr in net.hosts():
                 try:

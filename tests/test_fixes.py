@@ -148,7 +148,7 @@ class FixesTest(unittest.TestCase):
 
         with mock.patch.object(origin_server_ip, "_hardened_tls_client_context", return_value=ctx):
             with mock.patch.object(origin_server_ip.socket, "create_connection", return_value=object()):
-                self.assertTrue(verifier.verify_http("203.0.113.8"))
+                self.assertTrue(verifier.verify_http("8.8.4.8"))
 
         self.assertEqual(ctx.wrap_calls, 1)
 
