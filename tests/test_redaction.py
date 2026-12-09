@@ -144,6 +144,79 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(out.request.headers["authorization"], REDACTED)
 
 
+class UrlHeaderAndMultipartTest(unittest.TestCase):
+    def setUp(self):
+        self.policy = RedactionPolicy()
+
+    def test_url_bearing_headers_have_their_secrets_redacted(self):
+        h = self.policy.headers(
+            {
+                "Referer": "https://app.test/cb?access_token=abc&x=1#id_token=zzz",
+                "Location": "/cb?code=123&state=s",
+                "Content-Location": "https://u:p@app.test/a?password=1",
+                "Origin": "https://app.test",
+                "User-Agent": "ua",
+            }
+        )
+        self.assertEqual(
+            h["Referer"],
+            f"https://app.test/cb?access_token={REDACTED}&x=1#id_token={REDACTED}",
+        )
+        self.assertEqual(h["Location"], f"/cb?code={REDACTED}&state=s")
+        self.assertNotIn("p@", h["Content-Location"])
+        self.assertIn(f"password={REDACTED}", h["Content-Location"])
+        self.assertEqual(h["Origin"], "https://app.test")
+        self.assertEqual(h["User-Agent"], "ua")
+
+    def test_url_header_pairs_and_bad_urls(self):
+        pairs = self.policy.pairs([("Location", "/x?token=1"), ("X-Other", "v")])
+        self.assertEqual(pairs, [("Location", f"/x?token={REDACTED}"), ("X-Other", "v")])
+        self.assertEqual(self.policy.header_value("Referer", "http://[bad"), REDACTED)
+
+    def test_fragment_without_pairs_is_kept(self):
+        self.assertEqual(self.policy.url("https://a.test/p#section"), "https://a.test/p#section")
+
+    def multipart(self, *parts, boundary="XX"):
+        body = b""
+        for head, content in parts:
+            body += b"--" + boundary.encode() + b"\r\n" + head + b"\r\n\r\n" + content + b"\r\n"
+        return body + b"--" + boundary.encode() + b"--\r\n"
+
+    def test_multipart_sensitive_fields_are_redacted(self):
+        body = self.multipart(
+            (b'Content-Disposition: form-data; name="user"', b"bob"),
+            (b'Content-Disposition: form-data; name="password"', b"hunter2"),
+            (b'Content-Disposition: form-data; filename="a.txt"; name="api_key"', b"k-123"),
+            (b'Content-Disposition: form-data; name=csrf_token', b"c-9"),
+            (b'Content-Disposition: form-data; name="f"; filename="a.txt"', b"file data"),
+        )
+        out = self.policy.body(body, 'multipart/form-data; boundary="XX"')
+        self.assertIn(b"bob", out)
+        self.assertIn(b"file data", out)
+        for secret in (b"hunter2", b"k-123", b"c-9"):
+            self.assertNotIn(secret, out)
+        self.assertEqual(out.count(REDACTED.encode()), 3)
+
+    def test_multipart_unnamed_part_and_odd_pieces(self):
+        body = (
+            b"preamble\r\n--XX\r\nContent-Type: text/plain\r\n\r\nsecret?\r\n"
+            b"--XX\r\nbroken-no-blank-line--XX--\r\n"
+        )
+        out = self.policy.body(body, "multipart/form-data; boundary=XX")
+        self.assertNotIn(b"secret?", out)
+        self.assertTrue(out.startswith(b"preamble"))
+
+    def test_multipart_without_a_boundary_is_dropped(self):
+        self.assertEqual(self.policy.body(b"password=1", "multipart/form-data"), b"")
+
+    def test_minimal_and_raw_policies_unchanged_for_multipart(self):
+        body = self.multipart((b'Content-Disposition: form-data; name="password"', b"x"))
+        ctype = "multipart/form-data; boundary=XX"
+        self.assertEqual(RedactionPolicy("minimal").body(body, ctype), b"")
+        raw = RedactionPolicy("raw")
+        self.assertFalse(raw.active)
+
+
 class StoreTest(unittest.TestCase):
     def test_memory_and_spool_hold_only_redacted_data(self):
         with tempfile.TemporaryDirectory() as d:
