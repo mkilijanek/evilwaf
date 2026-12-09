@@ -419,7 +419,11 @@ class H2Connection:
             # escape kills the reader thread without a sentinel and the pumps
             # then wait on their queues until the join timeout.
             self._mark_closed(type(exc).__name__)
-            self._flush(wait=False)
+            # The GOAWAY is best effort: the relay may already have shut the
+            # socket, and a BrokenPipeError here would kill the reader thread
+            # before it queues its end-of-stream sentinel.
+            with contextlib.suppress(OSError):
+                self._flush(wait=False)
             return []
 
     def send_headers(self, stream_id: int, headers: list, end_stream: bool = False):
@@ -1027,18 +1031,23 @@ class H2SessionHandler:
             q: "_queue.Queue" = _queue.Queue()
 
             def read():
-                while True:
-                    evs = conn.recv_events(timeout=30)
-                    if evs:
-                        q.put(evs)
-                        continue
-                    # No events: the end only if the peer closed or went
-                    # silent. A read that stopped mid-frame must not end the
-                    # stream. Objects without these flags (test doubles)
-                    # keep the old meaning: empty is the end.
-                    if getattr(conn, "closed", True) or getattr(conn, "timed_out", True):
-                        q.put(None)
-                        return
+                try:
+                    while True:
+                        evs = conn.recv_events(timeout=30)
+                        if evs:
+                            q.put(evs)
+                            continue
+                        # No events: the end only if the peer closed or went
+                        # silent. A read that stopped mid-frame must not end
+                        # the stream. Objects without these flags (test
+                        # doubles) keep the old meaning: empty is the end.
+                        if getattr(conn, "closed", True) or getattr(
+                            conn, "timed_out", True
+                        ):
+                            return
+                finally:
+                    # Whatever ended the reader, the pump must wake up.
+                    q.put(None)
 
             threading.Thread(target=read, daemon=True).start()
             return q
