@@ -20,6 +20,7 @@ Run with::
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import logging
 import os
@@ -957,7 +958,9 @@ class EvilWAFMCPServer:
                     "target": target_prop,
                     "listen_host": {
                         "type": "string",
-                        "description": "Local bind address (default 127.0.0.1).",
+                        "description": "Local bind address (default 127.0.0.1). "
+                        "Must be a loopback address unless the operator set "
+                        "EVILWAF_MCP_ALLOW_REMOTE_LISTEN=1.",
                     },
                     "listen_port": {
                         "type": "integer",
@@ -1340,6 +1343,25 @@ class EvilWAFMCPServer:
 
         return create_interceptor(**kwargs)
 
+    @staticmethod
+    def _require_loopback_listen(host: str) -> None:
+        """The proxy has no client authentication, so a non-loopback bind is an
+        open forward proxy for the whole network. The model may not choose that;
+        the operator can allow it with ``EVILWAF_MCP_ALLOW_REMOTE_LISTEN=1``."""
+        bare = host.strip().strip("[]")
+        try:
+            loopback = ipaddress.ip_address(bare.split("%", 1)[0]).is_loopback
+        except ValueError:
+            loopback = bare.lower() == "localhost"
+        if loopback or os.environ.get("EVILWAF_MCP_ALLOW_REMOTE_LISTEN") == "1":
+            return
+        raise ToolError(
+            f"listen_host {host!r} is not a loopback address. The proxy has no "
+            "client authentication, so binding it to a network address would "
+            "expose an open proxy. Use 127.0.0.1, or have the operator set "
+            "EVILWAF_MCP_ALLOW_REMOTE_LISTEN=1."
+        )
+
     def _tool_proxy_start(self, args: Dict[str, Any]) -> Dict[str, Any]:
         target = _str_arg(args, "target")
         host = self._require_scope(target)
@@ -1352,6 +1374,7 @@ class EvilWAFMCPServer:
             _str_arg(args, "listen_host", required=False, default="127.0.0.1")
             or "127.0.0.1"
         )
+        self._require_loopback_listen(listen_host)
         listen_port = _int_arg(args, "listen_port", 8080, minimum=0, maximum=65535)
         intercept_https = _bool_arg(args, "intercept_https", True)
         record_limit = _int_arg(args, "record_limit", 20000, minimum=0)
