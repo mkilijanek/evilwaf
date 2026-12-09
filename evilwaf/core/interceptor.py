@@ -346,6 +346,7 @@ class H2Connection:
         # True when the last recv_events returned because nothing arrived in
         # time, as opposed to bytes that did not yet complete a frame.
         self.timed_out = False
+        self._ended: set = set()
 
     def initiate(self):
         with self._cond:
@@ -413,6 +414,8 @@ class H2Connection:
     def send_headers(self, stream_id: int, headers: list, end_stream: bool = False):
         with self._cond:
             self.conn.send_headers(stream_id, headers, end_stream=end_stream)
+            if end_stream:
+                self._ended.add(stream_id)
         self._flush()
 
     def send_data(
@@ -465,7 +468,12 @@ class H2Connection:
                 self._flush()
 
     def end_stream(self, stream_id: int):
+        # h2 reports END_STREAM-on-HEADERS both as stream_ended on the header
+        # event and as a separate StreamEnded; ending twice is a ProtocolError.
         with self._cond:
+            if stream_id in self._ended:
+                return
+            self._ended.add(stream_id)
             self.conn.end_stream(stream_id)
         self._flush()
 
@@ -479,6 +487,7 @@ class H2Connection:
         try:
             with self._cond:
                 self.conn.reset_stream(stream_id, error_code=error_code)
+                self._ended.discard(stream_id)
             self._flush()
         except Exception:
             pass

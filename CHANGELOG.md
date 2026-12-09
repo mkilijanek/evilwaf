@@ -103,6 +103,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool integration** — Any tool supporting `--proxy` now works with EvilWAF out of the box. No per-tool configuration required.
 
 ### Fixed
+- HTTP/2 requests and responses with no body (GET, HEAD, DELETE, 204) are no longer reset (#150). `H2Connection.end_stream` is now idempotent: h2 reports END_STREAM-on-HEADERS both on the header event and as a separate `StreamEnded`, and ending the upstream stream twice raised `ProtocolError`, so every bodiless request failed with a 502 `transport_error` although the origin had answered it.
 - Memory leaks during long proxy sessions with many concurrent connections
 - Unicode handling in host headers during MITM handshake
 - Certificate cache overflow causing stale cert errors on high-volume scans
