@@ -57,6 +57,7 @@ class Peer:
         self.headers = {}
         self.ended = set()
         self.reset = set()
+        self.trailers = {}
         self.stop = False
         self.t = threading.Thread(target=self._loop, daemon=True)
         self.t.start()
@@ -76,6 +77,8 @@ class Peer:
                         threading.Thread(
                             target=self.respond, args=(self, ev.stream_id), daemon=True
                         ).start()
+                elif isinstance(ev, h2e.TrailersReceived):
+                    self.trailers[ev.stream_id] = dict(ev.headers)
                 elif isinstance(ev, h2e.StreamReset):
                     self.reset.add(ev.stream_id)
 
@@ -321,6 +324,48 @@ class RelayTest(unittest.TestCase):
             t.join(30)
         self.assertFalse(t.is_alive(), "relay did not stop after both ends closed")
         return client, server, sunk
+
+    def test_response_trailers_reach_the_client(self):
+        def respond(peer, sid):
+            peer.c.send_headers(sid, [(":status", "200")])
+            peer.c.send_data(sid, b"payload", end_stream=False)
+            peer.c.send_trailers(sid, [("grpc-status", "0")])
+
+        def scenario(client, server):
+            client.c.send_headers(1, REQ, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.trailers, 10))
+            self.assertTrue(client.wait(lambda: 1 in client.ended, 10))
+            self.assertEqual(client.trailers[1]["grpc-status"], "0")
+            self.assertEqual(bytes(client.bodies[1]), b"payload")
+
+        self.run_relay(respond, scenario)
+
+    def test_request_trailers_reach_the_origin(self):
+        def scenario(client, server):
+            client.c.send_headers(1, REQ, end_stream=False)
+            client.c.send_data(1, b"body", end_stream=False)
+            client.c.send_trailers(1, [("x-checksum", "abc")])
+            self.assertTrue(server.wait(lambda: 1 in server.trailers, 10))
+            self.assertEqual(server.trailers[1]["x-checksum"], "abc")
+            self.assertEqual(bytes(server.bodies[1]), b"body")
+
+        self.run_relay(None, scenario)
+
+    def test_upstream_goaway_fails_in_flight_streams_promptly(self):
+        def respond(peer, sid):
+            with peer.c._cond:
+                peer.c.conn.close_connection(last_stream_id=0)
+            peer.c._flush()
+
+        def scenario(client, server):
+            started = time.monotonic()
+            client.c.send_headers(1, REQ, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.reset, 10))
+            self.assertLess(time.monotonic() - started, 5)
+
+        _, _, sunk = self.run_relay(respond, scenario)
+        self.assertEqual(len(sunk), 1)
+        self.assertEqual(sunk[0].response.transport_error, "UpstreamGoAway")
 
     def test_large_request_and_response_bodies_relay_intact(self):
         up = blob(900_000, seed=1)

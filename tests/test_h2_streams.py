@@ -70,6 +70,7 @@ def fake_h2():
         "ResponseReceived": event("ResponseReceived", ["stream_id", "headers"]),
         "DataReceived": event("DataReceived", ["stream_id", "data"]),
         "StreamEnded": event("StreamEnded", ["stream_id"]),
+        "TrailersReceived": event("TrailersReceived", ["stream_id", "headers"]),
         "StreamReset": event("StreamReset", ["stream_id"]),
         "WindowUpdated": event("WindowUpdated", []),
         "ConnectionTerminated": event("ConnectionTerminated", []),
@@ -89,6 +90,7 @@ class _Endpoint:
     def __init__(self, batches):
         self._batches = list(batches)
         self.conn = _Conn()
+        self.sock = mock.Mock()
 
     def recv_events(self, timeout=30):
         return self._batches.pop(0) if self._batches else []

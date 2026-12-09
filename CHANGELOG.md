@@ -10,6 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- HTTP/2: request and response trailers (gRPC `grpc-status`) are forwarded instead
+  of being dropped and the stream ended with an empty DATA frame (#199).
+- HTTP/2: when the origin sends GOAWAY, in-flight streams are failed at once (a
+  stream above `last_stream_id` is reset with REFUSED_STREAM so the client can
+  retry) and the relay closes, instead of the client waiting until its own timeout
+  and the handler blocking for up to 120 s. The h2 library cannot receive frames
+  after a GOAWAY, so streams cannot be drained (#198).
 - HTTP/1: HEAD, 1xx, 204 and 304 responses no longer fail as truncated when they
   carry a `Content-Length` (#197); `Expect: 100-continue` is not forwarded, so the
   interim 100 is never mistaken for the final response (#200).

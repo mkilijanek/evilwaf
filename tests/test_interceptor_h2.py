@@ -46,6 +46,11 @@ class InterceptorH2Test(unittest.TestCase):
                 self.headers = headers
                 self.stream_ended = stream_ended
 
+        class TrailersReceived:
+            def __init__(self, stream_id, headers):
+                self.stream_id = stream_id
+                self.headers = headers
+
         class WindowUpdated:
             pass
 
@@ -60,6 +65,7 @@ class InterceptorH2Test(unittest.TestCase):
                 ResponseReceived=ResponseReceived,
                 WindowUpdated=WindowUpdated,
                 ConnectionTerminated=ConnectionTerminated,
+                TrailersReceived=TrailersReceived,
             )
         )
 
@@ -74,6 +80,7 @@ class InterceptorH2Test(unittest.TestCase):
             def __init__(self, events_batches):
                 self._batches = list(events_batches)
                 self.conn = FakeConn()
+                self.sock = mock.Mock()
 
             def recv_events(self, timeout=30):
                 if self._batches:
@@ -84,6 +91,9 @@ class InterceptorH2Test(unittest.TestCase):
                 return None
 
             def send_data(self, *args, **kwargs):
+                return None
+
+            def send_trailers(self, *args, **kwargs):
                 return None
 
             def _flush(self):
@@ -234,6 +244,11 @@ class InterceptorH2Test(unittest.TestCase):
                 self.headers = headers
                 self.stream_ended = stream_ended
 
+        class TrailersReceived:
+            def __init__(self, stream_id, headers):
+                self.stream_id = stream_id
+                self.headers = headers
+
         class WindowUpdated:
             pass
 
@@ -248,6 +263,7 @@ class InterceptorH2Test(unittest.TestCase):
                 ResponseReceived=ResponseReceived,
                 WindowUpdated=WindowUpdated,
                 ConnectionTerminated=ConnectionTerminated,
+                TrailersReceived=TrailersReceived,
             )
         )
 
@@ -262,6 +278,7 @@ class InterceptorH2Test(unittest.TestCase):
             def __init__(self, batches):
                 self._batches = list(batches)
                 self.conn = BadConn()
+                self.sock = mock.Mock()
 
             def recv_events(self, timeout=30):
                 if self._batches:
@@ -272,6 +289,9 @@ class InterceptorH2Test(unittest.TestCase):
                 raise Exception("x")
 
             def send_data(self, *args, **kwargs):
+                raise Exception("x")
+
+            def send_trailers(self, *args, **kwargs):
                 raise Exception("x")
 
             def _flush(self):
@@ -290,11 +310,11 @@ class InterceptorH2Test(unittest.TestCase):
                 return None
 
         client_ep = BadEndpoint([
-            [RequestReceived(1, [(":method", "GET"), (":path", "/")]), DataReceived(1, b"a"), StreamEnded(1)],
+            [RequestReceived(1, [(":method", "GET"), (":path", "/")]), DataReceived(1, b"a"), TrailersReceived(1, [("x-t", "1")]), StreamEnded(1)],
             [WindowUpdated(), ConnectionTerminated()],
         ])
         server_ep = BadEndpoint([
-            [ResponseReceived(1, {":status": "500"}), DataReceived(1, b"b"), StreamEnded(1)],
+            [ResponseReceived(1, {":status": "500"}), DataReceived(1, b"b"), TrailersReceived(1, [("grpc-status", "2")]), StreamEnded(1)],
             [ConnectionTerminated()],
         ])
 

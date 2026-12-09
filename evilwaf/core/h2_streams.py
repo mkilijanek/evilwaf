@@ -75,6 +75,10 @@ class StreamTable:
                 self._total_body -= len(entry["body"])
             return entry
 
+    def ids(self) -> list:
+        with self._lock:
+            return list(self._streams)
+
     def __contains__(self, stream_id: int) -> bool:
         with self._lock:
             return stream_id in self._streams
