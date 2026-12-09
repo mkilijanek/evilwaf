@@ -407,6 +407,30 @@ class RelayTest(unittest.TestCase):
         self.run_relay(echo_digest(10), scenario)
         self.assertLess(time.monotonic() - started, 10)
 
+    def test_a_reader_that_dies_unexpectedly_still_releases_the_pumps(self):
+        original = i.H2Connection.recv_events
+
+        def flaky(self, timeout=10.0):
+            if "(read)" in threading.current_thread().name:
+                raise RuntimeError("reader exploded")
+            return original(self, timeout)
+
+        started = time.monotonic()
+        with mock.patch.object(i.H2Connection, "recv_events", flaky):
+            self.run_relay(echo_digest(10), lambda client, server: time.sleep(1))
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_goaway_flush_failure_after_a_protocol_error_is_not_fatal(self):
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=True, hostname="x")
+        a.sendall(b"\x00\x00\x03\x00\x00\x00\x00\x00\x00abc")
+        with mock.patch.object(conn, "_flush", side_effect=BrokenPipeError):
+            self.assertEqual(conn.recv_events(timeout=2), [])
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.error, "ProtocolError")
+
     def test_frames_split_across_reads_do_not_end_the_relay(self):
         # Dribble the client's bytes in tiny pieces so most reads end
         # mid-frame and yield no events. The relay must keep reading.
