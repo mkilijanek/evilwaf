@@ -71,7 +71,18 @@ def header_pairs(
     for k, v in headers.items():
         if k.lower() not in kept:
             pairs.append((k, v))
-    return pairs
+    return [(_wire_text(k), _wire_text(v)) for k, v in pairs]
+
+
+def _wire_text(text: str) -> str:
+    """Neutralise bytes that would end or split a header line on the wire.
+
+    A bare LF/CR/NUL inside a value (reachable from HTTP/2, where such bytes
+    are not framing) would otherwise let one field smuggle another.
+    """
+    if "\r" in text or "\n" in text or "\x00" in text:
+        return text.replace("\r", " ").replace("\n", " ").replace("\x00", " ")
+    return text
 
 
 # Status codes that are evidence of an active block. 5xx is deliberately not
