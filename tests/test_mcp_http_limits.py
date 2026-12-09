@@ -148,6 +148,68 @@ class DeadlineTest(Base):
         self.assertEqual(s.recv(10), b"")
 
 
+class OverallHeaderDeadlineTest(Base):
+    def test_trickled_headers_hit_the_overall_deadline(self):
+        # Each byte arrives well inside the per-read timeout, so only an
+        # overall deadline can stop this from holding the slot indefinitely.
+        self.start(request_timeout=0.6)
+        s = self.conn()
+        t0 = time.monotonic()
+        closed = False
+        for byte in b"POST /mcp HTTP/1.1\r\nHost: x\r\nX-Pad: " + b"a" * 200:
+            try:
+                s.sendall(bytes([byte]))
+            except OSError:
+                closed = True
+                break
+            time.sleep(0.1)
+            s.settimeout(0.01)
+            try:
+                if s.recv(10) == b"":
+                    closed = True
+                    break
+            except socket.timeout:
+                continue
+            except OSError:
+                closed = True
+                break
+        self.assertTrue(closed, "server kept a connection that trickled its headers")
+        self.assertLess(time.monotonic() - t0, 4)
+
+    def test_deadline_is_per_request_on_a_kept_alive_connection(self):
+        self.start(request_timeout=1.5)
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+        s = self.conn()
+        for _ in range(3):
+            time.sleep(0.8)
+            s.sendall(self.head(f"Content-Length: {len(body)}\r\n\r\n") + body)
+            self.assertEqual(self.status(s), 200)
+            s.settimeout(5)
+            # drain the body so the next status line starts clean
+            s.recv(65536)
+
+
+class NonAsciiHeaderTest(Base):
+    def raw(self, authorization=None, session=None):
+        lines = [b"POST /mcp HTTP/1.1", b"Host: x", b"Accept: application/json"]
+        lines.append(b"Authorization: Bearer " + (authorization or self.token.encode()))
+        lines.append(b"Mcp-Session-Id: " + (session or self.sid.encode()))
+        lines.append(b"Content-Length: 2")
+        return b"\r\n".join(lines) + b"\r\n\r\n{}"
+
+    def test_non_ascii_bearer_is_401_not_a_dropped_connection(self):
+        self.start()
+        s = self.conn()
+        s.sendall(self.raw(authorization=b"caf\xc3\xa9\xff"))
+        self.assertEqual(self.status(s), 401)
+
+    def test_non_ascii_session_id_is_rejected_cleanly(self):
+        self.start()
+        s = self.conn()
+        s.sendall(self.raw(session=b"s\xc3\xa9\xff"))
+        self.assertIn(self.status(s), (400, 404, 409))
+
+
 class ConnectionBudgetTest(Base):
     def test_over_budget_gets_503_and_recovers(self):
         self.start(max_connections=2, request_timeout=5)
