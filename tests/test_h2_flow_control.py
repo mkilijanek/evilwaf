@@ -392,6 +392,21 @@ class RelayTest(unittest.TestCase):
         self.assertTrue(all(r.response.transport_error == "" for r in sunk))
         self.assertTrue(all(r.response.status_code == 204 for r in sunk))
 
+    def test_malformed_frame_ends_the_relay_promptly(self):
+        # A frame the h2 state machine rejects (DATA on stream 0) must close
+        # the connection and stop the other pump, not leave it waiting out its
+        # read timeout (30 s) and the 120 s join.
+        started = time.monotonic()
+
+        def scenario(client, server):
+            client.c.sock.sendall(b"\x00\x00\x03\x00\x00\x00\x00\x00\x00abc")
+            # run_relay only closes the peers after this returns, so the relay
+            # has to stop on its own account.
+            time.sleep(2)
+
+        self.run_relay(echo_digest(10), scenario)
+        self.assertLess(time.monotonic() - started, 10)
+
     def test_frames_split_across_reads_do_not_end_the_relay(self):
         # Dribble the client's bytes in tiny pieces so most reads end
         # mid-frame and yield no events. The relay must keep reading.
