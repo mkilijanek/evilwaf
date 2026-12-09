@@ -35,6 +35,11 @@ def extract_host(target: str) -> str:
     raw = (target or "").strip()
     if not raw:
         raise ScopeError("empty target")
+    # urlparse and urllib3 disagree on "\\" and control characters in the
+    # authority, so a target can be authorised as one host and fetched as
+    # another ("http://169.254.169.254\\@ok.com/").
+    if "\\" in raw or any(ord(c) < 0x21 or ord(c) == 0x7F for c in raw):
+        raise ScopeError(f"target {target!r} contains a backslash or control character")
 
     # A bare IPv6 literal is not valid URL authority syntax: urlparse reads
     # "fd00::1" as host "fd00" port ":1", which would silently compare a
