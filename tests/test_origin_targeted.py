@@ -383,6 +383,7 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
 
         class Net:
             num_addresses = 10
+            network_address = o.ipaddress.ip_address("8.8.8.0")
 
             def hosts(self):
                 return [o.ipaddress.ip_address("8.8.8.8")]
@@ -616,7 +617,7 @@ class VerifyCertSANMatchingTest(unittest.TestCase):
         ctx.wrap_socket.return_value = sock
         with mock.patch.object(o, "_hardened_tls_client_context", return_value=ctx), \
              mock.patch.object(o.socket, "create_connection", return_value=mock.Mock()):
-            return verifier.verify_cert("203.0.113.10")
+            return verifier.verify_cert("8.8.4.10")
 
     def test_accepts_certificate_covering_the_domain(self):
         self.assertTrue(
