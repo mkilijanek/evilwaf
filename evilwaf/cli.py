@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import signal
 import sys
 import threading
@@ -831,6 +832,46 @@ def signal_handler(signum: int, frame: Any):
     sys.exit(0)
 
 
+TOR_PASSWORD_ENV = "EVILWAF_TOR_PASSWORD"
+
+
+def resolve_tor_password(
+    cli_value: str, file_path: Optional[str], env: Optional[Dict[str, str]] = None
+) -> str:
+    """Pick the Tor control password.
+
+    Precedence: ``--tor-password-file``, then ``EVILWAF_TOR_PASSWORD``, then
+    ``--tor-password``.
+    """
+    env = os.environ if env is None else env
+    if file_path:
+        with open(file_path, encoding="utf-8") as f:
+            return f.read().rstrip("\r\n")
+    return env.get(TOR_PASSWORD_ENV) or cli_value
+
+
+def tor_control_advice(
+    cli_form_used: bool, file_path: Optional[str], env: Optional[Dict[str, str]] = None
+) -> List[str]:
+    """Advice about how the password was supplied.
+
+    Takes only whether ``--tor-password`` was used, never its value, so nothing
+    printed here can contain the password. That flag is the one form visible
+    to other users in ``ps`` and ``/proc/<pid>/cmdline``.
+    """
+    env = os.environ if env is None else env
+    if file_path:
+        if os.name == "posix" and os.stat(file_path).st_mode & 0o077:
+            return ["the Tor control password file is readable by other users; run chmod 600 on it"]
+        return []
+    if not env.get(TOR_PASSWORD_ENV) and cli_form_used:
+        return [
+            "--tor-password is visible to other users in `ps`; prefer "
+            "--tor-password-file or the EVILWAF_TOR_PASSWORD environment variable"
+        ]
+    return []
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="evilwaf",
@@ -843,7 +884,9 @@ def main():
             "  --listen-port          Proxy listen port (default: 8080)\n"
             "  --enable-tor           Route all traffic through TOR with per-request IP rotation\n"
             "  --tor-control-port     TOR control port (default: 9051)\n"
-            "  --tor-password         TOR control password\n"
+            "  --tor-password         TOR control password (visible in ps; prefer the next two)\n"
+            "  --tor-password-file    Read the TOR control password from a file\n"
+            "                         (or set EVILWAF_TOR_PASSWORD)\n"
             "  --tor-rotate-every     Rotate TOR IP every N requests (default: 1)\n"
             "  --server-ip            Force all requests to this origin IP (WAF bypass)\n"
             "  --auto-hunt            Auto-discover origin IP behind WAF\n"
@@ -873,6 +916,8 @@ def main():
     parser.add_argument("--enable-tor",            action="store_true")
     parser.add_argument("--tor-control-port",      type=int, default=9051)
     parser.add_argument("--tor-password",          type=str, default="")
+    parser.add_argument("--tor-password-file",     type=str, default=None, metavar="FILE",
+                        help=f"Read the TOR control password from FILE (or set {TOR_PASSWORD_ENV})")
     parser.add_argument("--tor-rotate-every",      type=int, default=1)
     parser.add_argument("--server-ip",             type=str, default=None)
     parser.add_argument("--auto-hunt",             action="store_true")
@@ -898,6 +943,17 @@ def main():
     if args.server_ip and args.auto_hunt:
         print("[!] --server-ip and --auto-hunt cannot be used together")
         sys.exit(1)
+
+    try:
+        tor_password = resolve_tor_password(args.tor_password, args.tor_password_file)
+        advice_lines = tor_control_advice(
+            bool(args.tor_password), args.tor_password_file
+        )
+    except OSError as exc:
+        print(f"[!] Cannot read --tor-password-file: {exc}")
+        sys.exit(1)
+    for advice in advice_lines:
+        print(f"[!] {advice}")
 
     upstream_proxies = None
     if args.upstream_proxy:
@@ -954,7 +1010,7 @@ def main():
         listen_port=args.listen_port,
         enable_tor=args.enable_tor,
         tor_control_port=args.tor_control_port,
-        tor_password=args.tor_password,
+        tor_password=tor_password,
         tor_rotate_every=args.tor_rotate_every,
         server_ip=server_ip,
         target_host=parsed.hostname,

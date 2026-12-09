@@ -264,8 +264,10 @@ class InterceptorEnforcementTest(unittest.TestCase):
         self.assertAlmostEqual(cc.call_args.kwargs["timeout"], 3, delta=0.5)
 
     def test_proxied_upstream_checks_name_only(self):
-        ic = Interceptor(listen_port=0, destination_policy=policy(),
-                         upstream_proxies=["http://127.0.0.1:3128"])
+        # No real proxy listens here, so skip the (fail-closed) liveness probe.
+        with mock.patch.dict("os.environ", {"EVILWAF_PROXY_PROBE": "off"}):
+            ic = Interceptor(listen_port=0, destination_policy=policy(),
+                             upstream_proxies=["http://127.0.0.1:3128"])
         with self.assertRaises(DestinationDenied):
             ic._create_upstream_connection("evil.test", 443)
         rot = mock.Mock()
