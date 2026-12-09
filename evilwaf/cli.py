@@ -850,7 +850,7 @@ def resolve_tor_password(
     return env.get(TOR_PASSWORD_ENV) or cli_value
 
 
-def tor_password_warnings(
+def tor_control_advice(
     cli_form_used: bool, file_path: Optional[str], env: Optional[Dict[str, str]] = None
 ) -> List[str]:
     """Advice about how the password was supplied.
@@ -946,13 +946,13 @@ def main():
 
     try:
         tor_password = resolve_tor_password(args.tor_password, args.tor_password_file)
-        password_advice = tor_password_warnings(
+        advice_lines = tor_control_advice(
             bool(args.tor_password), args.tor_password_file
         )
     except OSError as exc:
         print(f"[!] Cannot read --tor-password-file: {exc}")
         sys.exit(1)
-    for advice in password_advice:
+    for advice in advice_lines:
         print(f"[!] {advice}")
 
     upstream_proxies = None
