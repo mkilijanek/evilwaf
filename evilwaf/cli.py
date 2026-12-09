@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import signal
 import sys
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
 import requests
@@ -831,6 +832,38 @@ def signal_handler(signum: int, frame: Any):
     sys.exit(0)
 
 
+TOR_PASSWORD_ENV = "EVILWAF_TOR_PASSWORD"
+
+
+def resolve_tor_password(
+    cli_value: str, file_path: Optional[str], env: Optional[Dict[str, str]] = None
+) -> Tuple[str, List[str]]:
+    """Pick the Tor control password and return it with any warnings.
+
+    Precedence: ``--tor-password-file``, then ``EVILWAF_TOR_PASSWORD``, then
+    ``--tor-password``. Only the last is visible to other users in ``ps`` and
+    ``/proc/<pid>/cmdline``, so using it draws a warning.
+    """
+    env = os.environ if env is None else env
+    warnings: List[str] = []
+    if file_path:
+        with open(file_path, encoding="utf-8") as f:
+            password = f.read().rstrip("\r\n")
+        if os.name == "posix" and os.stat(file_path).st_mode & 0o077:
+            warnings.append(
+                f"{file_path} is readable by other users; run chmod 600 on it"
+            )
+        return password, warnings
+    if env.get(TOR_PASSWORD_ENV):
+        return env[TOR_PASSWORD_ENV], warnings
+    if cli_value:
+        warnings.append(
+            "--tor-password is visible to other users in `ps`; prefer "
+            f"--tor-password-file or {TOR_PASSWORD_ENV}"
+        )
+    return cli_value, warnings
+
+
 def main():
     parser = argparse.ArgumentParser(
         prog="evilwaf",
@@ -843,7 +876,9 @@ def main():
             "  --listen-port          Proxy listen port (default: 8080)\n"
             "  --enable-tor           Route all traffic through TOR with per-request IP rotation\n"
             "  --tor-control-port     TOR control port (default: 9051)\n"
-            "  --tor-password         TOR control password\n"
+            "  --tor-password         TOR control password (visible in ps; prefer the next two)\n"
+            "  --tor-password-file    Read the TOR control password from a file\n"
+            "                         (or set EVILWAF_TOR_PASSWORD)\n"
             "  --tor-rotate-every     Rotate TOR IP every N requests (default: 1)\n"
             "  --server-ip            Force all requests to this origin IP (WAF bypass)\n"
             "  --auto-hunt            Auto-discover origin IP behind WAF\n"
@@ -873,6 +908,8 @@ def main():
     parser.add_argument("--enable-tor",            action="store_true")
     parser.add_argument("--tor-control-port",      type=int, default=9051)
     parser.add_argument("--tor-password",          type=str, default="")
+    parser.add_argument("--tor-password-file",     type=str, default=None, metavar="FILE",
+                        help=f"Read the TOR control password from FILE (or set {TOR_PASSWORD_ENV})")
     parser.add_argument("--tor-rotate-every",      type=int, default=1)
     parser.add_argument("--server-ip",             type=str, default=None)
     parser.add_argument("--auto-hunt",             action="store_true")
@@ -898,6 +935,16 @@ def main():
     if args.server_ip and args.auto_hunt:
         print("[!] --server-ip and --auto-hunt cannot be used together")
         sys.exit(1)
+
+    try:
+        tor_password, password_warnings = resolve_tor_password(
+            args.tor_password, args.tor_password_file
+        )
+    except OSError as exc:
+        print(f"[!] Cannot read --tor-password-file: {exc}")
+        sys.exit(1)
+    for warning in password_warnings:
+        print(f"[!] {warning}")
 
     upstream_proxies = None
     if args.upstream_proxy:
@@ -954,7 +1001,7 @@ def main():
         listen_port=args.listen_port,
         enable_tor=args.enable_tor,
         tor_control_port=args.tor_control_port,
-        tor_password=args.tor_password,
+        tor_password=tor_password,
         tor_rotate_every=args.tor_rotate_every,
         server_ip=server_ip,
         target_host=parsed.hostname,

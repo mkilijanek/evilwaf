@@ -1,5 +1,7 @@
 import random
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Tuple
 
@@ -46,10 +48,11 @@ class TorRotator:
     _available_proxies: List[Dict[str, str]] = field(default_factory=list, init=False, repr=False)
     _available_control_ports: List[int] = field(default_factory=list, init=False, repr=False)
     _lock: object = field(default=None, init=False, repr=False)
+    _rotate_lock: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
-        import threading
         self._lock = threading.Lock()
+        self._rotate_lock = threading.Lock()
         self._available_proxies = self._probe_proxies()
         self._available_control_ports = self._probe_control_ports()
         if not self._available_proxies:
@@ -57,31 +60,54 @@ class TorRotator:
         if not self._available_control_ports:
             self._available_control_ports = [self.control_port]
 
+    def _probe_one_proxy(self, proxy: Dict[str, str]) -> bool:
+        try:
+            r = requests.get(
+                "https://check.torproject.org/api/ip",
+                proxies=proxy,
+                timeout=5,
+            )
+            return bool(r.json().get("IsTor", False))
+        except Exception:
+            return False
+
     def _probe_proxies(self) -> List[Dict[str, str]]:
-        alive = []
-        for proxy in TOR_PROXIES:
-            try:
-                r = requests.get(
-                    "https://check.torproject.org/api/ip",
-                    proxies=proxy,
-                    timeout=5,
-                )
-                if r.json().get("IsTor", False):
-                    alive.append(proxy)
-            except Exception:
-                continue
-        return alive
+        # Concurrent: 15 candidates x 5 s serially was a ~75 s start-up with
+        # Tor absent.
+        with ThreadPoolExecutor(max_workers=len(TOR_PROXIES)) as ex:
+            verdicts = list(ex.map(self._probe_one_proxy, TOR_PROXIES))
+        return [p for p, ok in zip(TOR_PROXIES, verdicts) if ok]
+
+    @staticmethod
+    def _is_tor_control(ctrl: Controller) -> bool:
+        """True only if the peer answers PROTOCOLINFO like a Tor control port.
+
+        PROTOCOLINFO is valid before authentication, so this identifies Tor
+        without handing any credential to whatever is listening.
+        """
+        try:
+            return getattr(ctrl.get_protocolinfo(), "tor_version", None) is not None
+        except Exception:
+            return False
+
+    def _authenticate(self, ctrl: Controller) -> bool:
+        """Authenticate, sending the password only to a confirmed Tor."""
+        if not self._is_tor_control(ctrl):
+            return False
+        ctrl.authenticate(password=self.control_password)
+        return True
+
+    def _probe_one_control_port(self, port: int) -> bool:
+        try:
+            with Controller.from_port(port=port) as ctrl:
+                return self._authenticate(ctrl)
+        except Exception:
+            return False
 
     def _probe_control_ports(self) -> List[int]:
-        alive = []
-        for port in TOR_CONTROL_PORTS:
-            try:
-                with Controller.from_port(port=port) as ctrl:
-                    ctrl.authenticate(password=self.control_password)
-                    alive.append(port)
-            except Exception:
-                continue
-        return alive
+        with ThreadPoolExecutor(max_workers=len(TOR_CONTROL_PORTS)) as ex:
+            verdicts = list(ex.map(self._probe_one_control_port, TOR_CONTROL_PORTS))
+        return [p for p, ok in zip(TOR_CONTROL_PORTS, verdicts) if ok]
 
     def _next_proxy(self) -> Dict[str, str]:
         with self._lock:
@@ -96,7 +122,8 @@ class TorRotator:
         for port in self._available_control_ports:
             try:
                 with Controller.from_port(port=port) as ctrl:
-                    ctrl.authenticate(password=self.control_password)
+                    if not self._authenticate(ctrl):
+                        continue
                     ctrl.signal(Signal.NEWNYM)
                     rotated = True
             except Exception:
@@ -112,17 +139,21 @@ class TorRotator:
         return Controller.from_port(port=self.control_port)
 
     def rotate_circuit(self) -> bool:
-        now = time.time()
-        elapsed = now - self._last_rotation_time
-        if elapsed < self.min_rotate_interval:
-            time.sleep(self.min_rotate_interval - elapsed)
-        ok = self._rotate_all_circuits()
-        if ok:
-            with self._lock:
-                self._rotation_counter += 1
-                self._last_rotation_time = time.time()
-                self._current_ip = None
-        return ok
+        # One rotation at a time: check-sleep-rotate-record has to be atomic or
+        # concurrent callers all see "enough time passed" and skip the limit.
+        with self._rotate_lock:  # type: ignore[attr-defined]
+            with self._lock:  # type: ignore[attr-defined]
+                last = self._last_rotation_time
+            elapsed = time.time() - last
+            if elapsed < self.min_rotate_interval:
+                time.sleep(self.min_rotate_interval - elapsed)
+            ok = self._rotate_all_circuits()
+            if ok:
+                with self._lock:  # type: ignore[attr-defined]
+                    self._rotation_counter += 1
+                    self._last_rotation_time = time.time()
+                    self._current_ip = None
+            return ok
 
     def get_proxy_dict(self) -> Dict[str, str]:
         return self._next_proxy()
@@ -157,7 +188,8 @@ class TorRotator:
         return False
 
     def rotate_and_verify(self, max_attempts: int = 3) -> Tuple[bool, Optional[str]]:
-        prev_ip = self._current_ip
+        with self._lock:  # type: ignore[attr-defined]
+            prev_ip = self._current_ip
         for _ in range(max_attempts):
             ok = self.rotate_circuit()
             if not ok:
@@ -168,23 +200,27 @@ class TorRotator:
                 with self._lock:
                     self._current_ip = ip
                 return True, ip
-        return False, self._current_ip
+        with self._lock:  # type: ignore[attr-defined]
+            return False, self._current_ip
 
     def per_request_proxy(self) -> Dict:
-        return {
-            "proxies": self._next_proxy(),
-            "rotation_count": self._rotation_counter,
-            "current_ip": self._current_ip,
-        }
+        proxies = self._next_proxy()
+        with self._lock:  # type: ignore[attr-defined]
+            return {
+                "proxies": proxies,
+                "rotation_count": self._rotation_counter,
+                "current_ip": self._current_ip,
+            }
 
     def should_rotate(self, request_count: int, rotate_every: int = 1) -> bool:
         return request_count % max(rotate_every, 1) == 0
 
     def get_stats(self) -> Dict:
-        return {
-            "available_proxies": len(self._available_proxies),
-            "available_control_ports": len(self._available_control_ports),
-            "rotation_count": self._rotation_counter,
-            "current_ip": self._current_ip,
-            "current_proxy_index": self._current_proxy_index,
-        }
+        with self._lock:  # type: ignore[attr-defined]
+            return {
+                "available_proxies": len(self._available_proxies),
+                "available_control_ports": len(self._available_control_ports),
+                "rotation_count": self._rotation_counter,
+                "current_ip": self._current_ip,
+                "current_proxy_index": self._current_proxy_index,
+            }
