@@ -30,7 +30,7 @@ class ParseTest(unittest.TestCase):
             "host:+80", "host:8_0", "host:٨٠", "::1", "2001:db8::1", "[::1", "[::1]x",
             "[::1]:", "[::1]:abc", "[nothex]:80", "[1.2.3.4]:80", "[]:80", "ho st:80",
             "host\r\nX: y:80", "host/path:80", "user@host:80", "host?x:80", "host#:80",
-            "host\x00:80", "host\x7f:80",
+            "host\x00:80", "host\x7f:80", "*:443", "*.example.com:443", "a*b:80",
         ]
         for text in bad:
             with self.subTest(text=text):
@@ -111,7 +111,7 @@ class InterceptorIPv6Test(unittest.TestCase):
         self.assertEqual(inter._create_upstream_connection.call_args.args[:2], ("::1", 443))
 
     def test_connect_malformed_is_400_and_never_connects(self):
-        for bad in ("::1", "host:abc", "[::1", "host:99999", "", "a b:80"):
+        for bad in ("::1", "host:abc", "[::1", "host:99999", "", "a b:80", "*:443", "*.example.com:443"):
             with self.subTest(bad=bad):
                 inter = self.make_inter()
                 h = self.handler(inter)
