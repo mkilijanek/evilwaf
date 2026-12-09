@@ -362,7 +362,11 @@ def _compose_url(target: str, path: str) -> str:
     """
     base = target if "://" in target else f"http://{target}"
     parsed = urllib.parse.urlsplit(base)
-    scheme = parsed.scheme or "http"
+    scheme = (parsed.scheme or "http").lower()
+    if scheme not in ("http", "https"):
+        # urllib would otherwise open ftp:// and file:// directly, bypassing
+        # both the proxy and the destination policy.
+        raise ToolError(f"unsupported URL scheme {scheme!r}; use http or https")
     netloc = parsed.netloc or parsed.path
     if not path:
         chosen = parsed.path if parsed.netloc else "/"
