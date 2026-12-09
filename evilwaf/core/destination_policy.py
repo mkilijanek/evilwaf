@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from typing import Any, Callable, Iterable, List, Optional, Set
 from urllib.parse import urljoin, urlparse
 
@@ -137,9 +138,33 @@ class DestinationPolicy:
     ) -> socket.socket:
         """Direct, policy-checked TCP connection pinned to the vetted address."""
         addrs = self.check(host, port, resolve=not proxied)
-        sock = socket.create_connection((addrs[0], port), timeout=timeout)
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        return sock
+        if not addrs:
+            raise ValueError(
+                "no vetted address to connect to (proxied lookups have none)"
+            )
+        # Every vetted address in resolver order, inside one overall deadline: a
+        # host whose first record (often an unreachable AAAA) is dead must not
+        # fail when a later one works, nor multiply the caller's timeout.
+        deadline = time.monotonic() + timeout
+        last: Optional[OSError] = None
+        for addr in addrs:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                sock = socket.create_connection((addr, port), timeout=remaining)
+            except OSError as exc:
+                last = exc
+                continue
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            return sock
+        raise (
+            last
+            if last is not None
+            else TimeoutError(
+                f"connecting to {host}:{port} timed out after {timeout:g}s"
+            )
+        )
 
     def follow_redirects(
         self,
@@ -160,6 +185,10 @@ class DestinationPolicy:
             response = get(current, timeout=timeout, allow_redirects=False)
             location = (getattr(response, "headers", None) or {}).get("Location")
             if response.status_code in REDIRECT_STATUSES and location:
+                # A streamed redirect body is never read; release the socket.
+                close = getattr(response, "close", None)
+                if callable(close):
+                    close()
                 current = urljoin(current, location)
                 continue
             return response

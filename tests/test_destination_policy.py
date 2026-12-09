@@ -111,7 +111,9 @@ class ConnectTest(unittest.TestCase):
         p = policy()
         with mock.patch("socket.create_connection") as cc:
             sock = p.create_connection("ok.test", 443, 7)
-        cc.assert_called_once_with((PUBLIC, 443), timeout=7)
+        cc.assert_called_once()
+        self.assertEqual(cc.call_args.args, ((PUBLIC, 443),))
+        self.assertAlmostEqual(cc.call_args.kwargs["timeout"], 7, delta=0.5)
         self.assertIs(sock, cc.return_value)
 
     def test_denied_never_opens_a_socket(self):
@@ -120,10 +122,58 @@ class ConnectTest(unittest.TestCase):
                 policy(mapping={"ok.test": ["127.0.0.1"]}).create_connection("ok.test", 80, 5)
         cc.assert_not_called()
 
-    def test_proxied_flag_skips_dns_and_still_requires_pinned_ip_list(self):
+    def test_proxied_flag_skips_dns_and_has_no_address_to_connect_to(self):
         p = policy()
-        with self.assertRaises(IndexError):
+        with self.assertRaises(ValueError):
             p.create_connection("ok.test", 80, 5, proxied=True)
+
+    def test_falls_through_to_the_next_vetted_address(self):
+        p = policy(mapping={"ok.test": [PUBLIC, "8.8.4.4"]})
+        good = mock.Mock()
+
+        def connect(addr, timeout):
+            if addr[0] == PUBLIC:
+                raise OSError("unreachable")
+            return good
+
+        with mock.patch("socket.create_connection", side_effect=connect) as cc:
+            sock = p.create_connection("ok.test", 443, 6)
+        self.assertIs(sock, good)
+        self.assertEqual([c.args[0] for c in cc.call_args_list], [(PUBLIC, 443), ("8.8.4.4", 443)])
+        good.setsockopt.assert_called_once()
+
+    def test_all_addresses_failing_raises_the_last_error(self):
+        p = policy(mapping={"ok.test": [PUBLIC, "8.8.4.4"]})
+        with mock.patch(
+            "socket.create_connection", side_effect=[OSError("first"), OSError("last")]
+        ):
+            with self.assertRaises(OSError) as ctx:
+                p.create_connection("ok.test", 443, 6)
+        self.assertEqual(str(ctx.exception), "last")
+
+    def test_attempts_share_one_deadline(self):
+        p = policy(mapping={"ok.test": [PUBLIC, "8.8.4.4", "8.8.8.8"]})
+        clock = iter([0.0, 0.0, 4.0, 9.0, 9.0, 9.0])
+        seen = []
+
+        def connect(addr, timeout):
+            seen.append(round(timeout, 1))
+            raise OSError("slow")
+
+        with mock.patch("socket.create_connection", side_effect=connect):
+            with mock.patch("evilwaf.core.destination_policy.time.monotonic", side_effect=lambda: next(clock)):
+                with self.assertRaises(OSError):
+                    p.create_connection("ok.test", 443, 5)
+        self.assertEqual(seen, [5.0, 1.0])
+
+    def test_expired_deadline_raises_timeout_not_a_hang(self):
+        p = policy()
+        clock = iter([0.0, 99.0])
+        with mock.patch("socket.create_connection") as cc:
+            with mock.patch("evilwaf.core.destination_policy.time.monotonic", side_effect=lambda: next(clock)):
+                with self.assertRaises(TimeoutError):
+                    p.create_connection("ok.test", 443, 5)
+        cc.assert_not_called()
 
 
 class RedirectTest(unittest.TestCase):
@@ -209,7 +259,9 @@ class InterceptorEnforcementTest(unittest.TestCase):
         ic = Interceptor(listen_port=0, destination_policy=policy())
         with mock.patch("socket.create_connection") as cc:
             ic._create_upstream_connection("ok.test", 443, timeout=3)
-        cc.assert_called_once_with((PUBLIC, 443), timeout=3)
+        cc.assert_called_once()
+        self.assertEqual(cc.call_args.args, ((PUBLIC, 443),))
+        self.assertAlmostEqual(cc.call_args.kwargs["timeout"], 3, delta=0.5)
 
     def test_proxied_upstream_checks_name_only(self):
         ic = Interceptor(listen_port=0, destination_policy=policy(),
@@ -287,7 +339,7 @@ class McpWiringTest(unittest.TestCase):
 
         mod.RequestException = RequestException
 
-        def get(url, timeout=None, allow_redirects=None):
+        def get(url, timeout=None, allow_redirects=None, **_kw):
             seen.append(url)
             r = mock.Mock(status_code=302, headers={"Location": "http://169.254.169.254/"})
             return r

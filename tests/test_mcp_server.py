@@ -596,17 +596,38 @@ class WAFToolTest(unittest.TestCase):
 
         module.RequestException = RequestException
 
+        class Raw:
+            def __init__(self, data):
+                self._data = data.encode() if isinstance(data, str) else data
+                self.asked = None
+
+            def read(self, amt=None, decode_content=False):
+                self.asked = amt
+                if isinstance(body, Exception):
+                    raise body
+                return self._data[:amt]
+
         class Resp:
             def __init__(self):
                 self.status_code = status
                 self.headers = headers or {"Server": "cloudflare", "CF-RAY": "abc"}
-                self.text = body
+                self.raw = Raw(body)
+                self.encoding = None
+                self.closed = False
                 self.cookies = {"__cfduid": "x"} if cookies is None else cookies
+
+            def close(self):
+                self.closed = True
+
+        module.last = []
 
         def get(url, timeout=None, allow_redirects=None, **_kw):
             if raise_exc:
                 raise RequestException(raise_exc)
-            return Resp()
+            module.stream = _kw.get("stream")
+            resp = Resp()
+            module.last.append(resp)
+            return resp
 
         module.get = get
         return module, RequestException
@@ -642,6 +663,34 @@ class WAFToolTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn("failed", payload["error"])
         self.assertNotIn("connection refused", payload["error"])
+
+    def test_detect_streams_and_caps_the_body(self):
+        server, _ = make_server()
+        big = "A" * (ms.WAF_DETECT_MAX_BYTES + 500)
+        module, _ = self._fake_requests(status=200, headers={}, body=big, cookies={})
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertTrue(module.stream)
+        self.assertEqual(module.last[0].raw.asked, ms.WAF_DETECT_MAX_BYTES + 1)
+        self.assertTrue(payload["body_truncated"])
+        self.assertTrue(module.last[0].closed)
+
+    def test_detect_small_body_is_not_flagged_truncated(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests(status=200, headers={}, body="ok", cookies={})
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            _, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertFalse(payload["body_truncated"])
+
+    def test_detect_survives_a_body_read_failure(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests(body=OSError("reset"))
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status_code"], 403)
+        self.assertTrue(module.last[0].closed)
 
     def test_detect_requires_target(self):
         server, _ = make_server()
@@ -2054,7 +2103,7 @@ class RequestSendTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn("no proxy session", payload["error"])
 
-    def test_rate_limit_is_enforced_per_session(self):
+    def test_rate_limit_is_enforced(self):
         server, _interceptor, _sent = self._ready()
         for _ in range(ms.SEND_RATE_LIMIT):
             is_error, _ = call_tool(server, "request_send", {"target": IN_SCOPE})
@@ -2064,14 +2113,10 @@ class RequestSendTest(unittest.TestCase):
         self.assertIn("rate limit", payload["error"])
         self.assertIn("retry in", payload["error"])
 
-    def test_the_budget_is_per_session_not_global(self):
-        server, created = make_server()
-        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
-        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
-
+    def _fake_send(self, server):
         def fake_send(session, url, method, headers, body, timeout):
-            # Append a record so the settle wait returns at once; this test is
-            # about the budget, not about record arrival.
+            # Append a record so the settle wait returns at once; these tests
+            # are about the budget, not about record arrival.
             session.interceptor.add_record(host=IN_SCOPE, request_id="rid-b")
             return {
                 "request_id": "rid-b",
@@ -2082,17 +2127,34 @@ class RequestSendTest(unittest.TestCase):
             }
 
         server._send_through_proxy = fake_send
+
+    def test_the_budget_is_shared_by_every_session(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        self._fake_send(server)
         for _ in range(ms.SEND_RATE_LIMIT):
             call_tool(server, "request_send", {"target": IN_SCOPE, "session_id": "s1"})
-        is_error, _ = call_tool(
-            server, "request_send", {"target": IN_SCOPE, "session_id": "s1"}
-        )
+        # Four sessions used to mean four budgets; now s2 shares s1's.
+        for sid in ("s1", "s2"):
+            is_error, payload = call_tool(
+                server, "request_send", {"target": IN_SCOPE, "session_id": sid}
+            )
+            self.assertTrue(is_error, sid)
+            self.assertIn("rate limit", payload["error"])
+
+    def test_restarting_the_proxy_does_not_reset_the_budget(self):
+        server, created = make_server()
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        self._fake_send(server)
+        for _ in range(ms.SEND_RATE_LIMIT):
+            call_tool(server, "request_send", {"target": IN_SCOPE})
+        call_tool(server, "proxy_stop", {"session_id": "s1"})
+        call_tool(server, "proxy_start", {"target": IN_SCOPE, "listen_port": 0})
+        self._fake_send(server)
+        is_error, payload = call_tool(server, "request_send", {"target": IN_SCOPE})
         self.assertTrue(is_error)
-        # s2 has its own budget.
-        is_error, _ = call_tool(
-            server, "request_send", {"target": IN_SCOPE, "session_id": "s2"}
-        )
-        self.assertFalse(is_error)
+        self.assertIn("rate limit", payload["error"])
 
     def test_a_transport_error_is_reported_not_raised(self):
         server, _ = make_server()
