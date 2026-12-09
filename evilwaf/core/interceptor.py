@@ -675,6 +675,37 @@ class H1Parser:
             buf = buf[sz + 2:]
 
     @classmethod
+    def read_chunked_file(cls, rfile) -> bytes:
+        """Decode a chunked body from a buffered file, trailers included.
+
+        Reads through the final blank line so the next request on a keep-alive
+        connection starts on a message boundary.
+        """
+
+        def line() -> bytes:
+            data = rfile.readline(MAX_HEADER_BYTES + 1)
+            if not data.endswith(b"\n"):
+                raise TruncatedMessage("chunked body cut short")
+            return data.rstrip(b"\r\n")
+
+        body = bytearray()
+        while True:
+            size_line = line().split(b";")[0].strip()
+            if not re.fullmatch(rb"[0-9A-Fa-f]{1,16}", size_line):
+                raise TruncatedMessage(f"invalid chunk size {size_line[:20]!r}")
+            sz = int(size_line, 16)
+            if sz == 0:
+                while line():
+                    pass
+                return bytes(body)
+            if len(body) + sz > MAX_MESSAGE_BODY:
+                raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
+            data = rfile.read(sz)
+            if len(data) != sz or line() != b"":
+                raise TruncatedMessage("chunked body cut short")
+            body += data
+
+    @classmethod
     def extract_header_pairs(cls, raw: bytes) -> List[Tuple[str, str]]:
         """Header fields in wire order, repeated fields kept (name case preserved)."""
         pairs: List[Tuple[str, str]] = []
@@ -1575,13 +1606,22 @@ class Interceptor:
                             req.cookies[ck.strip()] = cv.strip()
                 if parsed.query:
                     req.query_params = parse_qs(parsed.query)
-                cl = int(self.headers.get("Content-Length", 0) or 0)
-                if cl > 0:
-                    try:
-                        req.body = self.rfile.read(cl)
-                    except Exception:
-                        req.body = b""
+                req.body = self._read_body()
                 return req
+
+            def _read_body(self) -> bytes:
+                pairs = list(self.headers.items())
+                if H1Parser.ambiguous_framing(pairs):
+                    raise TruncatedMessage("ambiguous request framing")
+                if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+                    return H1Parser.read_chunked_file(self.rfile)
+                cl = int(self.headers.get("Content-Length", 0) or 0)
+                if cl > MAX_MESSAGE_BODY:
+                    raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
+                body = self.rfile.read(cl) if cl > 0 else b""
+                if len(body) != cl:
+                    raise TruncatedMessage(f"body cut short: {len(body)} of {cl} bytes")
+                return body
 
             def _dispatch(self):
                 try:
@@ -1609,6 +1649,18 @@ class Interceptor:
                 except AuthorityError as e:
                     try:
                         self.send_error(400, f"bad request authority: {e}")
+                    except Exception:
+                        pass
+                except MessageTooLarge as e:
+                    self.close_connection = True
+                    try:
+                        self.send_error(413, str(e))
+                    except Exception:
+                        pass
+                except TruncatedMessage as e:
+                    self.close_connection = True
+                    try:
+                        self.send_error(400, f"bad request body: {e}")
                     except Exception:
                         pass
                 except Exception as e:
