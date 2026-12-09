@@ -181,7 +181,13 @@ jobs:
         run: |
           python -m evilwaf.cli -t http://127.0.0.1:18080 --no-tui --listen-host 127.0.0.1 --listen-port 8080 >/tmp/evilwaf.log 2>&1 &
           echo $! > /tmp/evilwaf.pid
-          sleep 5
+          for _ in $(seq 1 60); do
+            python -c "import socket; socket.create_connection(('127.0.0.1', 8080), 1).close()" 2>/dev/null && exit 0
+            sleep 1
+          done
+          echo "EvilWAF did not start listening on 127.0.0.1:8080" >&2
+          cat /tmp/evilwaf.log >&2
+          exit 1
 
       - name: Run benchmark smoke
         run: |
