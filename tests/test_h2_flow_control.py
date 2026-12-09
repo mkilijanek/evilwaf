@@ -242,6 +242,24 @@ class SendDataWindowTest(unittest.TestCase):
         self.assertTrue(conn.closed)
         self.assertEqual(conn.error, "SSLError")
 
+    def test_undecodable_header_bytes_close_the_connection(self):
+        # h2 is configured to decode headers as UTF-8; a byte that is not
+        # raises UnicodeDecodeError, which used to kill the reader thread
+        # without marking the connection closed.
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        conn = i.H2Connection(b, is_server=False, hostname="x")
+        a.sendall(b"junk")
+        with mock.patch.object(
+            conn.conn,
+            "receive_data",
+            side_effect=UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "invalid"),
+        ):
+            self.assertEqual(conn.recv_events(timeout=2), [])
+        self.assertTrue(conn.closed)
+        self.assertEqual(conn.error, "UnicodeDecodeError")
+
     def test_a_reader_does_not_wait_behind_a_writer(self):
         a, b = socket.socketpair()
         self.addCleanup(a.close)
@@ -366,6 +384,26 @@ class RelayTest(unittest.TestCase):
         _, _, sunk = self.run_relay(respond, scenario)
         self.assertEqual(len(sunk), 1)
         self.assertEqual(sunk[0].response.transport_error, "UpstreamGoAway")
+
+    def test_origin_reset_reaches_the_client(self):
+        def respond(peer, sid):
+            peer.c.reset_stream(sid, 7)  # REFUSED_STREAM
+
+        def scenario(client, server):
+            client.c.send_headers(1, REQ, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.reset, 10))
+
+        _, _, sunk = self.run_relay(respond, scenario)
+        self.assertEqual(sunk, [])
+
+    def test_client_reset_reaches_the_origin(self):
+        def scenario(client, server):
+            client.c.send_headers(1, REQ, end_stream=False)
+            self.assertTrue(server.wait(lambda: 1 in server.headers, 10))
+            client.c.reset_stream(1, 8)  # CANCEL
+            self.assertTrue(server.wait(lambda: 1 in server.reset, 10))
+
+        self.run_relay(None, scenario)
 
     def test_large_request_and_response_bodies_relay_intact(self):
         up = blob(900_000, seed=1)

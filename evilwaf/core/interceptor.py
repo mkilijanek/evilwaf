@@ -418,8 +418,10 @@ class H2Connection:
         except (ssl.SSLError, OSError) as exc:
             self._mark_closed(type(exc).__name__)
             return []
-        except h2.exceptions.ProtocolError as exc:
-            # A malformed frame must end the connection visibly: letting it
+        except (h2.exceptions.ProtocolError, UnicodeError) as exc:
+            # UnicodeError: header bytes that are not UTF-8 make h2 raise while
+            # decoding. Either way a malformed frame must end the connection
+            # visibly: letting it
             # escape kills the reader thread without a sentinel and the pumps
             # then wait on their queues until the join timeout.
             self._mark_closed(type(exc).__name__)
@@ -1076,6 +1078,9 @@ class H2SessionHandler:
             if self.callbacks.get("record"):
                 self.callbacks["record"](record)
 
+        def _reset_code(ev) -> int:
+            return int(getattr(ev, "error_code", 0) or 0)
+
         def fail_stream(sid, exc):
             """A forwarding error ends that stream visibly, never silently."""
             req_info = pending.pop(sid)
@@ -1182,8 +1187,11 @@ class H2SessionHandler:
                             fail_stream(sid, exc)
 
                     elif isinstance(ev, reset_events):
+                        # The client gave up on the stream: tell the origin, or
+                        # it keeps the stream (and its concurrency slot) open.
                         pending.pop(ev.stream_id)
                         response_store.pop(ev.stream_id)
+                        server_h2.reset_stream(ev.stream_id, _reset_code(ev))
 
                     elif isinstance(ev, h2.events.WindowUpdated):
                         pass
@@ -1241,8 +1249,14 @@ class H2SessionHandler:
                             fail_stream(sid, exc)
 
                     elif isinstance(ev, reset_events):
-                        pending.pop(ev.stream_id)
-                        response_store.pop(ev.stream_id)
+                        # The origin reset the stream: relay it, or the client
+                        # waits on a stream that will never complete.
+                        # Reset streams are released without a record, as
+                        # before; only the relaying is new.
+                        sid = ev.stream_id
+                        pending.pop(sid)
+                        response_store.pop(sid)
+                        client_h2.reset_stream(sid, _reset_code(ev))
 
                     elif isinstance(ev, h2.events.ConnectionTerminated):
                         # h2 treats every frame after a GOAWAY as a protocol
