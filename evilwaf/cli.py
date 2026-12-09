@@ -862,7 +862,7 @@ def tor_control_advice(
     env = os.environ if env is None else env
     if file_path:
         if os.name == "posix" and os.stat(file_path).st_mode & 0o077:
-            return [f"{file_path} is readable by other users; run chmod 600 on it"]
+            return ["the Tor control password file is readable by other users; run chmod 600 on it"]
         return []
     if not env.get(TOR_PASSWORD_ENV) and cli_form_used:
         return [
