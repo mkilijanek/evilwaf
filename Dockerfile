@@ -40,8 +40,8 @@ COPY requirements.lock .
 # Install Python dependencies from the lockfile, not the floating ranges in
 # requirements.in, so the image matches what CI tests and pip-audit scans and
 # two builds of the same commit cannot resolve different versions.
-RUN pip install --upgrade pip && \
-    pip install --no-cache-dir -r requirements.lock
+RUN pip install --no-cache-dir pip==26.3 && \
+    pip install --no-cache-dir --require-hashes -r requirements.lock
 
 # Copy project files
 COPY . .
