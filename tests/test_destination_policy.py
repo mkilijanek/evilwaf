@@ -4,7 +4,7 @@ from unittest import mock
 
 from evilwaf.core.destination_policy import DestinationDenied, DestinationPolicy
 from evilwaf.core.interceptor import Interceptor, MITMHandshaker
-from evilwaf.core.mcp_scope import TargetScope
+from evilwaf.core.mcp_scope import ScopeError, TargetScope, extract_host
 
 PUBLIC = "93.184.216.34"
 
@@ -323,3 +323,30 @@ class McpWiringTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostParsingAgreementTest(unittest.TestCase):
+    def policy(self):
+        return DestinationPolicy(TargetScope(["ok.com"]))
+
+    def test_backslash_authority_is_refused(self):
+        with self.assertRaises(DestinationDenied):
+            self.policy().check_url("http://169.254.169.254\\@ok.com/latest/", resolve=False)
+
+    def test_control_characters_are_refused(self):
+        for url in ("http://ok.com\t.evil/x", "http://ok.com\x00/x", "http://ok.com/\x7f"):
+            with self.subTest(url=url), self.assertRaises(DestinationDenied):
+                self.policy().check_url(url, resolve=False)
+
+    def test_extract_host_rejects_backslash(self):
+        with self.assertRaises(ScopeError):
+            extract_host("ok.com\\evil.com")
+
+    def test_parser_disagreement_is_refused(self):
+        with mock.patch("urllib3.util.parse_url", return_value=mock.Mock(host="evil.com")):
+            with self.assertRaises(DestinationDenied):
+                self.policy().check_url("http://ok.com/", resolve=False)
+
+    def test_agreeing_url_still_allowed(self):
+        self.policy().check_url("http://ok.com:8080/a?b=c", resolve=False)
+        self.policy().check_url("http://OK.com./a", resolve=False)

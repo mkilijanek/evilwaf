@@ -367,6 +367,31 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(len(sunk), len(sids))
         self.assertTrue(all(r.response.transport_error == "" for r in sunk))
 
+    def test_bodiless_request_and_response_relay_without_reset(self):
+        get = [
+            (":method", "GET"),
+            (":path", "/x"),
+            (":scheme", "https"),
+            (":authority", "example.com"),
+        ]
+
+        def respond(peer, sid):
+            peer.c.send_headers(sid, [(":status", "204")], end_stream=True)
+
+        def scenario(client, server):
+            client.c.send_headers(1, get, end_stream=True)
+            self.assertTrue(client.wait(lambda: 1 in client.ended, 20))
+            client.c.send_headers(3, get, end_stream=True)
+            self.assertTrue(client.wait(lambda: 3 in client.ended, 20))
+
+        client, server, sunk = self.run_relay(respond, scenario)
+        self.assertEqual(client.reset, set())
+        self.assertEqual(server.reset, set())
+        self.assertEqual(client.headers[1][":status"], "204")
+        self.assertEqual(len(sunk), 2)
+        self.assertTrue(all(r.response.transport_error == "" for r in sunk))
+        self.assertTrue(all(r.response.status_code == 204 for r in sunk))
+
     def test_frames_split_across_reads_do_not_end_the_relay(self):
         # Dribble the client's bytes in tiny pieces so most reads end
         # mid-frame and yield no events. The relay must keep reading.

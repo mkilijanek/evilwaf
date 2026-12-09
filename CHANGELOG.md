@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Invalid upstream proxy URLs fail closed (#165). `ProxyRotator` used to drop URLs with an unknown scheme or no host, and when none were left `create_connection` connected directly, sending the user's real address to the target with no error. `ProxyRotator.validate` now raises `ValueError` naming every rejected URL, the constructor uses it, and the CLI validates `--upstream-proxy` and `--proxy-file` entries and exits before any traffic. A proxy URL with no host (for example `socks5://`) is rejected too.
+- HTTP/2 requests and responses with no body (GET, HEAD, DELETE, 204) are no longer reset (#150). `H2Connection.end_stream` is now idempotent: h2 reports END_STREAM-on-HEADERS both on the header event and as a separate `StreamEnded`, and ending the upstream stream twice raised `ProtocolError`, so every bodiless request failed with a 502 `transport_error` although the origin had answered it.
+- Scope bypass via host-parsing disagreement (#158): `extract_host` now rejects backslashes and control characters, and `DestinationPolicy.check_url` refuses a URL whose host urllib3 (what `requests` uses) would fetch differs from the host that was authorised, so `http://169.254.169.254\\@ok.com/` no longer passes as `ok.com`. Redirect hops go through the same check.
+
 ### Changed
 - Modules moved under the `evilwaf` namespace (#73): `core` and `chemistry` are now `evilwaf.core` and `evilwaf.chemistry`, and the former top-level `evilwaf.py` is `evilwaf/cli.py`. The installed distribution no longer ships bare top-level `core` or `chemistry` packages, removing the collision risk that kept this project off any index; see `docs/MCP_SERVER.md`. Entry points are now `evilwaf.cli:main` and `evilwaf.core.mcp_server:main`. `chemistry/data/*` is resolved via `importlib.resources` rather than `__file__`. No compatibility shim is kept for `import core.*` / `import chemistry.*`; anything importing those bare names must switch to `evilwaf.core.*` / `evilwaf.chemistry.*`. Run the CLI as `python -m evilwaf.cli ...` or via the `evilwaf` console script; the MCP server as `python -m evilwaf.core.mcp_server` or `evilwaf-mcp`.
 - Moved to tls-client 2.x (#81): `requirements.in` is `tls-client>=2,<3`, `requirements.lock` pins 2.0.0, and the rotator now uses 2.x identifiers (fixing the six names 2.x removed, which caused 502s on roughly one request in five). 2.x has no Edge identifiers, so the pool uses Chromium ones; desktop Safari stops at 16.0 and newer Safari comes only as iOS. `paired_with_tcp` moved to the `TCP_PAIRING` table, which startup validation now checks. This changes the TLS fingerprints sent on the wire; the bypass-rate comparison against a WAF you are authorised to test has not been run.
@@ -103,7 +108,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tool integration** — Any tool supporting `--proxy` now works with EvilWAF out of the box. No per-tool configuration required.
 
 ### Fixed
-- Invalid upstream proxy URLs fail closed (#165). `ProxyRotator` used to drop URLs with an unknown scheme or no host, and when none were left `create_connection` connected directly, sending the user's real address to the target with no error. `ProxyRotator.validate` now raises `ValueError` naming every rejected URL, the constructor uses it, and the CLI validates `--upstream-proxy` and `--proxy-file` entries and exits before any traffic. A proxy URL with no host (for example `socks5://`) is rejected too.
 - Memory leaks during long proxy sessions with many concurrent connections
 - Unicode handling in host headers during MITM handshake
 - Certificate cache overflow causing stale cert errors on high-volume scans
