@@ -837,31 +837,40 @@ TOR_PASSWORD_ENV = "EVILWAF_TOR_PASSWORD"
 
 def resolve_tor_password(
     cli_value: str, file_path: Optional[str], env: Optional[Dict[str, str]] = None
-) -> Tuple[str, List[str]]:
-    """Pick the Tor control password and return it with any warnings.
+) -> str:
+    """Pick the Tor control password.
 
     Precedence: ``--tor-password-file``, then ``EVILWAF_TOR_PASSWORD``, then
-    ``--tor-password``. Only the last is visible to other users in ``ps`` and
-    ``/proc/<pid>/cmdline``, so using it draws a warning.
+    ``--tor-password``.
     """
     env = os.environ if env is None else env
-    warnings: List[str] = []
     if file_path:
         with open(file_path, encoding="utf-8") as f:
-            password = f.read().rstrip("\r\n")
+            return f.read().rstrip("\r\n")
+    return env.get(TOR_PASSWORD_ENV) or cli_value
+
+
+def tor_password_warnings(
+    cli_value: str, file_path: Optional[str], env: Optional[Dict[str, str]] = None
+) -> List[str]:
+    """Advice about how the password was supplied.
+
+    Kept separate from ``resolve_tor_password`` and deliberately given no
+    access to the password's *value* beyond whether the CLI form was used, so
+    nothing printed here can contain it. ``--tor-password`` is the one form
+    visible to other users in ``ps`` and ``/proc/<pid>/cmdline``.
+    """
+    env = os.environ if env is None else env
+    if file_path:
         if os.name == "posix" and os.stat(file_path).st_mode & 0o077:
-            warnings.append(
-                f"{file_path} is readable by other users; run chmod 600 on it"
-            )
-        return password, warnings
-    if env.get(TOR_PASSWORD_ENV):
-        return env[TOR_PASSWORD_ENV], warnings
-    if cli_value:
-        warnings.append(
+            return [f"{file_path} is readable by other users; run chmod 600 on it"]
+        return []
+    if not env.get(TOR_PASSWORD_ENV) and cli_value:
+        return [
             "--tor-password is visible to other users in `ps`; prefer "
             f"--tor-password-file or {TOR_PASSWORD_ENV}"
-        )
-    return cli_value, warnings
+        ]
+    return []
 
 
 def main():
@@ -937,14 +946,13 @@ def main():
         sys.exit(1)
 
     try:
-        tor_password, password_warnings = resolve_tor_password(
-            args.tor_password, args.tor_password_file
-        )
+        tor_password = resolve_tor_password(args.tor_password, args.tor_password_file)
+        password_advice = tor_password_warnings(args.tor_password, args.tor_password_file)
     except OSError as exc:
         print(f"[!] Cannot read --tor-password-file: {exc}")
         sys.exit(1)
-    for warning in password_warnings:
-        print(f"[!] {warning}")
+    for advice in password_advice:
+        print(f"[!] {advice}")
 
     upstream_proxies = None
     if args.upstream_proxy:
