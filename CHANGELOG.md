@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (#195, part of #204).
 - HTTP/2: header bytes that are not UTF-8 close the connection instead of killing
   the reader thread and leaving the relay hung until the idle timeout (#196).
+- HTTP/1: HEAD, 1xx, 204 and 304 responses no longer fail as truncated when they
+  carry a `Content-Length` (#197); `Expect: 100-continue` is not forwarded, so the
+  interim 100 is never mistaken for the final response (#200).
+- HTTP/1: a bare LF/CR/NUL in a header block is refused (header smuggling) and is
+  stripped from forwarded values (#203); pipelined bytes are no longer merged into
+  the previous request's body, an oversized or non-numeric `Content-Length` is
+  refused instead of crashing the handler, and the forwarder no longer duplicates
+  the origin's `Server`/`Date` or leaks the BaseHTTP banner (part of #205).
 - `request_send`/`request_replay` accept only http(s) targets; `ftp://` and `file://`
   used to be opened directly by urllib, bypassing the proxy and the destination
   policy (#189).

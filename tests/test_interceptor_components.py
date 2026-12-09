@@ -82,7 +82,7 @@ class InterceptorComponentTest(unittest.TestCase):
                 self.headers = []
                 self.wfile = io.BytesIO()
 
-            def send_response(self, code, text):
+            def send_response_only(self, code, text):
                 self.code = code
                 self.text = text
 

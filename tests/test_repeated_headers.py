@@ -98,7 +98,7 @@ class RepeatedHeadersTest(unittest.TestCase):
                 self.sent = []
                 self.wfile = io.BytesIO()
 
-            def send_response(self, code, text):
+            def send_response_only(self, code, text):
                 pass
 
             def send_header(self, k, v):

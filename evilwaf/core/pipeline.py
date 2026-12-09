@@ -196,7 +196,10 @@ class Forwarder:
                 response.body,
                 header_pairs(response.raw_headers, response.headers),
             )
-            handler.send_response(response.status_code, response.status_text)
+            # send_response would add the proxy's own Server/Date next to the
+            # origin's copies (and fingerprint BaseHTTP); forward only what
+            # the origin sent.
+            handler.send_response_only(response.status_code, response.status_text)
             for k, v in headers:
                 handler.send_header(k, v)
             handler.send_header("Connection", "close")
