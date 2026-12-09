@@ -867,7 +867,7 @@ def tor_control_advice(
     if not env.get(TOR_PASSWORD_ENV) and cli_form_used:
         return [
             "--tor-password is visible to other users in `ps`; prefer "
-            f"--tor-password-file or {TOR_PASSWORD_ENV}"
+            "--tor-password-file or the EVILWAF_TOR_PASSWORD environment variable"
         ]
     return []
 
