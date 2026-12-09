@@ -18,6 +18,9 @@ cannot rely on operator discipline per command. So the server enforces it:
   `core/mcp_scope.py` **before** doing any work.
 - The scope is **empty by default**. An unconfigured server cannot probe
   anything — every traffic-generating tool refuses.
+- `proxy_start` binds loopback addresses only: the proxy has no client
+  authentication, so a network bind would be an open forward proxy. An operator
+  can allow it with `EVILWAF_MCP_ALLOW_REMOTE_LISTEN=1`; the model cannot.
 - `proxy_start` scopes `override_ip` as well as `target`, so origin-direct
   testing cannot be used to reach a host outside the authorized set.
 

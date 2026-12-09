@@ -372,6 +372,42 @@ class ProxyToolTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn("storage policy", json.dumps(payload))
 
+    def test_listen_host_must_be_loopback_unless_the_operator_allows_it(self):
+        target = f"http://{IN_SCOPE}:8080/app"
+        for bad in ("0.0.0.0", "192.168.1.5", "::", "example.com", "[::ffff:10.0.0.1]"):
+            with self.subTest(host=bad):
+                server, created = make_server()
+                is_error, payload = call_tool(
+                    server,
+                    "proxy_start",
+                    {"target": target, "listen_host": bad, "listen_port": 0},
+                )
+                self.assertTrue(is_error)
+                self.assertIn("not a loopback address", payload["error"])
+                self.assertEqual(created, [])
+        for good in ("127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost", "LocalHost"):
+            with self.subTest(host=good):
+                server, created = make_server()
+                is_error, _ = call_tool(
+                    server,
+                    "proxy_start",
+                    {"target": target, "listen_host": good, "listen_port": 0},
+                )
+                self.assertFalse(is_error)
+                self.assertEqual(len(created), 1)
+
+    def test_operator_opt_in_allows_a_non_loopback_listen_host(self):
+        target = f"http://{IN_SCOPE}:8080/app"
+        server, created = make_server()
+        with mock.patch.dict(os.environ, {"EVILWAF_MCP_ALLOW_REMOTE_LISTEN": "1"}):
+            is_error, _ = call_tool(
+                server,
+                "proxy_start",
+                {"target": target, "listen_host": "0.0.0.0", "listen_port": 0},
+            )
+        self.assertFalse(is_error)
+        self.assertEqual(len(created), 1)
+
     def test_start_status_and_duplicate_guard(self):
         server, created = make_server()
         is_error, payload = call_tool(
