@@ -130,7 +130,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             def recv(self, _):
                 return b""
 
-        self.assertEqual(i.H1Parser._read_chunked(SockNoMore(), b""), b"")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockNoMore(), b"")
 
         class SockInvalid:
             def __init__(self):
@@ -142,7 +143,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             def recv(self, _):
                 return self.parts.pop(0) if self.parts else b""
 
-        self.assertEqual(i.H1Parser._read_chunked(SockInvalid(), b""), b"")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockInvalid(), b"")
 
         class SockTooBig:
             def __init__(self):
@@ -200,8 +202,8 @@ class InterceptorTargetedTest(unittest.TestCase):
                     return raw
                 return b""
 
-        h2, b2 = i.H1Parser.read_message(SockCLBreak())
-        self.assertTrue(h2 and b2 == b"12")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser.read_message(SockCLBreak())
 
         class SockCLExcept:
             def __init__(self):
@@ -216,8 +218,8 @@ class InterceptorTargetedTest(unittest.TestCase):
                     return raw
                 raise i.socket.timeout()
 
-        h3, b3 = i.H1Parser.read_message(SockCLExcept())
-        self.assertTrue(h3 and b3 == b"12")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser.read_message(SockCLExcept())
 
         class SockChunked:
             def __init__(self):
@@ -249,7 +251,8 @@ class InterceptorTargetedTest(unittest.TestCase):
                     return b"5\r\n"
                 raise i.socket.timeout()
 
-        self.assertEqual(i.H1Parser._read_chunked(SockReadChunkErr(), b""), b"")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockReadChunkErr(), b"")
 
     def test_mitm_and_advisor_magic_forwarder(self):
         ca = mock.Mock()
@@ -648,7 +651,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             def recv(self, _):
                 raise i.socket.timeout()
 
-        self.assertEqual(i.H1Parser._read_chunked(SockSizeErr(), b""), b"")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockSizeErr(), b"")
 
         class SockChunkGrow:
             def __init__(self):
@@ -660,7 +664,8 @@ class InterceptorTargetedTest(unittest.TestCase):
             def recv(self, _):
                 return self.parts.pop(0) if self.parts else b""
 
-        self.assertEqual(i.H1Parser._read_chunked(SockChunkGrow(), b""), b"ab")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockChunkGrow(), b"")
         class SockChunkNoMore:
             def __init__(self):
                 self.parts = [b"3\r\na", b""]
@@ -668,7 +673,8 @@ class InterceptorTargetedTest(unittest.TestCase):
                 return None
             def recv(self, _):
                 return self.parts.pop(0) if self.parts else b""
-        self.assertEqual(i.H1Parser._read_chunked(SockChunkNoMore(), b""), b"")
+        with self.assertRaises(i.TruncatedMessage):
+            i.H1Parser._read_chunked(SockChunkNoMore(), b"")
 
         ca = mock.Mock()
         ca.get_certificate_for_host.return_value = ("c", "k")
