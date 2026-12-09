@@ -110,6 +110,41 @@ class NotificationHub:
                 pass
 
 
+class _DeadlineReader:
+    """A request-scoped overall deadline for reads from a connection.
+
+    The socket timeout bounds one blocking read, so a client sending a header
+    byte every few seconds would hold a connection slot forever. Each read here
+    is capped by the time left in the deadline armed for the current request.
+    """
+
+    def __init__(self, raw: Any, sock: Any, limit: float) -> None:
+        self._raw = raw
+        self._sock = sock
+        self._limit = limit
+        self._deadline = time.monotonic() + limit
+
+    def arm(self) -> None:
+        self._deadline = time.monotonic() + self._limit
+
+    def _tick(self) -> None:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("request deadline exceeded")
+        self._sock.settimeout(remaining)
+
+    def readline(self, *args: Any) -> bytes:
+        self._tick()
+        return self._raw.readline(*args)  # type: ignore[no-any-return]
+
+    def read1(self, *args: Any) -> bytes:
+        self._tick()
+        return self._raw.read1(*args)  # type: ignore[no-any-return]
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._raw, name)
+
+
 class _Handler(BaseHTTPRequestHandler):
     """One MCP endpoint: POST to call, GET to stream, DELETE to end."""
 
@@ -128,6 +163,13 @@ class _Handler(BaseHTTPRequestHandler):
         # every blocking read and write (including the TLS handshake).
         self.timeout = self.server.request_timeout  # type: ignore[attr-defined,misc]
         super().setup()
+        self.rfile = _DeadlineReader(  # type: ignore[assignment]
+            self.rfile, self.connection, self.timeout
+        )
+
+    def handle_one_request(self) -> None:
+        self.rfile.arm()  # type: ignore[attr-defined]
+        super().handle_one_request()
 
     # -------------------------------------------------------------- helpers
     def _reject(self, code: int, message: str) -> None:
@@ -155,7 +197,11 @@ class _Handler(BaseHTTPRequestHandler):
         if scheme.lower() != "bearer" or not presented:
             self._reject(401, "missing bearer token")
             return False
-        if not secrets.compare_digest(presented, self.server.token):  # type: ignore[attr-defined]
+        # compare_digest raises TypeError on non-ASCII str; compare bytes.
+        if not secrets.compare_digest(
+            presented.encode("utf-8", "surrogateescape"),
+            self.server.token.encode("utf-8"),  # type: ignore[attr-defined]
+        ):
             self._reject(401, "invalid bearer token")
             return False
 
@@ -263,17 +309,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._respond_json(response, extra)
 
     def _read_body(self, length: int) -> bytes:
-        """Read exactly ``length`` bytes inside one overall deadline.
-
-        The socket timeout only bounds a single read, so a client sending one
-        byte every few seconds would otherwise hold the worker indefinitely.
-        """
-        deadline = time.monotonic() + self.server.request_timeout  # type: ignore[attr-defined]
+        """Read exactly ``length`` bytes inside the request's overall deadline
+        (enforced by the connection reader, so a trickle cannot extend it)."""
         chunks: List[bytes] = []
         remaining = length
         while remaining:
-            if time.monotonic() > deadline:
-                raise TimeoutError("body deadline exceeded")
             chunk = self.rfile.read1(min(remaining, 65536))
             if not chunk:
                 raise ValueError("connection closed mid-body")
@@ -405,7 +445,8 @@ class MCPHTTPServer(ThreadingHTTPServer):
     def owns(self, session_id: str) -> bool:
         with self._owner_lock:
             if self._owner is None or not secrets.compare_digest(
-                session_id, self._owner
+                session_id.encode("utf-8", "surrogateescape"),
+                self._owner.encode("utf-8"),
             ):
                 return False
             if self._owner_expired():
