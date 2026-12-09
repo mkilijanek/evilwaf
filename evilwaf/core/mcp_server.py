@@ -23,6 +23,7 @@ import argparse
 import ipaddress
 import json
 import logging
+import math
 import os
 import sys
 import threading
@@ -281,6 +282,8 @@ def _float_arg(
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ToolError(f"argument {name!r} must be a number")
     value = float(value)
+    if not math.isfinite(value):
+        raise ToolError(f"argument {name!r} must be a finite number")
     if minimum is not None and value < minimum:
         raise ToolError(f"argument {name!r} must be >= {minimum}")
     if maximum is not None and value > maximum:
@@ -1883,9 +1886,13 @@ class EvilWAFMCPServer:
         finally:
             response.close()
         truncated = len(raw) > WAF_DETECT_MAX_BYTES
-        body = raw[:WAF_DETECT_MAX_BYTES].decode(
-            response.encoding or "utf-8", errors="replace"
-        )
+        try:
+            body = raw[:WAF_DETECT_MAX_BYTES].decode(
+                response.encoding or "utf-8", errors="replace"
+            )
+        except LookupError:
+            # The charset comes from the (attacker-controlled) response.
+            body = raw[:WAF_DETECT_MAX_BYTES].decode("utf-8", errors="replace")
 
         found = detector.detect_all(
             response_body=body,
@@ -2043,7 +2050,14 @@ class EvilWAFMCPServer:
                 params["progressToken"] = token
             self._notify("notifications/progress", params)
 
-        run.hunter = self._make_hunter(host, args, progress_callback=on_progress)
+        try:
+            run.hunter = self._make_hunter(host, args, progress_callback=on_progress)
+        except BaseException:
+            # The slot was reserved above to enforce the cap atomically; a
+            # bad argument must not leave a zombie that counts as running.
+            with self._lock:
+                self._hunts.pop(hunt_id, None)
+            raise
 
         async def main() -> Any:
             run.loop = asyncio.get_running_loop()
@@ -2336,7 +2350,7 @@ def serve(
             continue
         try:
             message = json.loads(line)
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             emit(_error_response(None, PARSE_ERROR, f"invalid JSON: {exc}"))
             continue
         response = srv.handle_message(message)

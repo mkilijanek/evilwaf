@@ -274,7 +274,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             message = json.loads(raw or b"null")
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             self._respond_json(
                 _error_response(None, PARSE_ERROR, f"invalid JSON: {exc}")
             )
@@ -387,7 +387,11 @@ class _Handler(BaseHTTPRequestHandler):
         self._respond_json({"closed": closed})
 
     def log_message(self, fmt: str, *args: Any) -> None:
-        sys.stderr.write("evilwaf-mcp: %s\n" % (fmt % args))
+        # The request line is attacker-controlled and this runs pre-auth:
+        # escape control characters so it cannot forge log lines or drive
+        # the terminal.
+        line = (fmt % args).encode("unicode_escape").decode("ascii")
+        sys.stderr.write("evilwaf-mcp: %s\n" % line)
 
 
 class MCPHTTPServer(ThreadingHTTPServer):
