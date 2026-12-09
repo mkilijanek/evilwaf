@@ -676,6 +676,22 @@ class WAFToolTest(unittest.TestCase):
         self.assertTrue(payload["body_truncated"])
         self.assertTrue(module.last[0].closed)
 
+    def test_detect_survives_a_bogus_server_charset(self):
+        server, _ = make_server()
+        module, _ = self._fake_requests(status=200, headers={}, body="hello", cookies={})
+        real_get = module.get
+
+        def get(*args, **kwargs):
+            resp = real_get(*args, **kwargs)
+            resp.encoding = "not-a-charset"
+            return resp
+
+        module.get = get
+        with mock.patch.dict(sys.modules, {"requests": module}):
+            is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
+        self.assertFalse(is_error)
+        self.assertEqual(payload["status_code"], 200)
+
     def test_detect_small_body_is_not_flagged_truncated(self):
         server, _ = make_server()
         module, _ = self._fake_requests(status=200, headers={}, body="ok", cookies={})
