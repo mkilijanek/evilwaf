@@ -10,6 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- HTTP/2: an origin's `RST_STREAM` is relayed to the client (it used to wait for a
+  stream that would never finish); a client's reset is relayed to the origin so it frees its concurrency slot
+  (#195, part of #204).
+- HTTP/2: header bytes that are not UTF-8 close the connection instead of killing
+  the reader thread and leaving the relay hung until the idle timeout (#196).
 - `request_send`/`request_replay` accept only http(s) targets; `ftp://` and `file://`
   used to be opened directly by urllib, bypassing the proxy and the destination
   policy (#189).
