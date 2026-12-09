@@ -58,7 +58,7 @@ silently truncated to `fd00`.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.lock   # pinned, reproducible
+.venv/bin/pip install --require-hashes -r requirements.lock   # pinned + hash-verified
 .venv/bin/pip install .                      # provides the console scripts
 ```
 
