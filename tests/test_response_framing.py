@@ -140,7 +140,7 @@ class FakeHandler:
         self.wfile = io.BytesIO()
         self.status = None
 
-    def send_response(self, code, text=None):
+    def send_response_only(self, code, text=None):
         self.status = code
 
     def send_header(self, k, v):

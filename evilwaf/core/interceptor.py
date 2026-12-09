@@ -578,18 +578,33 @@ class H1Parser:
         headers_raw = raw[:header_end]
         body = raw[header_end:]
 
+        # Only CRLF may appear in a header block: a bare LF/CR/NUL is how one
+        # field is smuggled inside another, so the message is refused.
+        if re.search(rb"\r(?!\n)|(?<!\r)\n|\x00", headers_raw):
+            return b"", b""
         pairs = cls.extract_header_pairs(headers_raw)
         if cls.ambiguous_framing(pairs):
             return b"", b""
+        if response_to is not None and cls._response_is_bodiless(headers_raw, response_to):
+            # HEAD, 1xx, 204 and 304 never carry a body whatever their
+            # Content-Length says; reading one would hang or report a
+            # truncation that did not happen.
+            return headers_raw, b""
         hdrs = cls.extract_headers(headers_raw)
         cl_str = hdrs.get("content-length", "")
         te = hdrs.get("transfer-encoding", "").lower()
 
         cl = cl_str.strip()
         if cl:
+            # ambiguous_framing has already refused anything but ASCII digits.
+            if len(cl) > 18:
+                raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
             total = int(cl)
             if total > MAX_MESSAGE_BODY:
                 raise MessageTooLarge(f"body exceeds {MAX_MESSAGE_BODY} bytes")
+            # Bytes past the declared length are the next pipelined message,
+            # not part of this body.
+            body = body[:total]
             remaining = total - len(body)
             while remaining > 0:
                 try:
@@ -611,17 +626,28 @@ class H1Parser:
         elif response_to is not None and cls._body_runs_to_close(headers_raw, response_to):
             body = cls._read_until_close(sock, body)
 
+        elif response_to is None:
+            # A request with no framing has no body; whatever follows the
+            # headers is a pipelined request, which we do not serve.
+            body = b""
+
         return headers_raw, body
 
     @classmethod
-    def _body_runs_to_close(cls, headers_raw: bytes, request_method: str) -> bool:
+    def _response_is_bodiless(cls, headers_raw: bytes, request_method: str) -> bool:
         if request_method.upper() == "HEAD":
-            return False
+            return True
         pr = cls.parse_response_line(headers_raw)
         if not pr:
             return False
         status = pr[1]
-        return not (100 <= status < 200 or status in (204, 304))
+        return 100 <= status < 200 or status in (204, 304)
+
+    @classmethod
+    def _body_runs_to_close(cls, headers_raw: bytes, request_method: str) -> bool:
+        if cls.parse_response_line(headers_raw) is None:
+            return False
+        return not cls._response_is_bodiless(headers_raw, request_method)
 
     @classmethod
     def _read_until_close(cls, sock, already_read: bytes) -> bytes:
@@ -769,8 +795,11 @@ class H1Parser:
     @classmethod
     def build_request(cls, req: InterceptedRequest) -> bytes:
         path = req.path or "/"
+        # `expect` is dropped because the body has already been read in full:
+        # forwarding it makes the origin answer 100 Continue first, and that
+        # interim response would be taken for the final one.
         drop = {"proxy-connection", "proxy-authorization", "transfer-encoding",
-                "host", "connection", REQUEST_ID_HEADER}
+                "host", "connection", "expect", REQUEST_ID_HEADER}
         if req.body:
             drop.add("content-length")
         pairs = [(k, v) for k, v in header_pairs(req.raw_headers, req.headers)

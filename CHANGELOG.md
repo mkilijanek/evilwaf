@@ -10,6 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- HTTP/1: HEAD, 1xx, 204 and 304 responses no longer fail as truncated when they
+  carry a `Content-Length` (#197); `Expect: 100-continue` is not forwarded, so the
+  interim 100 is never mistaken for the final response (#200).
+- HTTP/1: a bare LF/CR/NUL in a header block is refused (header smuggling) and is
+  stripped from forwarded values (#203); pipelined bytes are no longer merged into
+  the previous request's body, an oversized or non-numeric `Content-Length` is
+  refused instead of crashing the handler, and the forwarder no longer duplicates
+  the origin's `Server`/`Date` or leaks the BaseHTTP banner (part of #205).
 - `waf_detect`: the `x-cache`/`x-served-by`/`x-powered-by` body patterns no longer
   go quadratic (they scanned to the end of a 1 MiB body per occurrence), header
   values are bounded before matching, and a bogus server charset no longer raises
