@@ -123,6 +123,13 @@ class DestinationPolicy:
             port = parsed.port or (443 if parsed.scheme == "https" else 80)
         except (ScopeError, ValueError) as exc:
             raise DestinationDenied(f"bad destination {url!r}: {exc}") from exc
+        from urllib3.util import parse_url
+
+        fetched = (parse_url(url).host or "").strip("[]").strip(".").lower()
+        if fetched != host:
+            raise DestinationDenied(
+                f"{url!r} is authorised as {host!r} but would be fetched as {fetched!r}"
+            )
         return self.check(host, port, resolve=resolve)
 
     def create_connection(
