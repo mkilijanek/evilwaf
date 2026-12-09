@@ -1170,7 +1170,7 @@ class GitHubLeakScanner:
                 continue
             for ip in self._extract_from_code(resp):
                 try:
-                    addr = ipaddress.ip_address(ip)
+                    ipaddress.ip_address(ip)  # ValueError: not an address
                     is_waf, _ = _is_waf_ip(ip)
                     if not _is_private_ip(ip) and not is_waf:
                         results.append(OriginResult(
