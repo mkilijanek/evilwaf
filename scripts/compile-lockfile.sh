@@ -45,7 +45,7 @@ compile() {
     cat "$LOCKFILE" > "$pins"
   fi
   # uv writes the output file atomically, so it needs a real path, not a pipe.
-  uv pip compile --no-header --quiet --python-version "$PYTHON_VERSION" \
+  uv pip compile --no-header --quiet --generate-hashes --python-version "$PYTHON_VERSION" \
     "${args[@]}" --output-file "$pins" "$SOURCE"
   { printf '%s\n' "$HEADER"; cat "$pins"; } > "$out"
   rm -f "$pins"
