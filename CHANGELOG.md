@@ -18,6 +18,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the previous request's body, an oversized or non-numeric `Content-Length` is
   refused instead of crashing the handler, and the forwarder no longer duplicates
   the origin's `Server`/`Date` or leaks the BaseHTTP banner (part of #205).
+- `request_send`/`request_replay` accept only http(s) targets; `ftp://` and `file://`
+  used to be opened directly by urllib, bypassing the proxy and the destination
+  policy (#189).
+- `DestinationPolicy` no longer treats NAT64 (`64:ff9b::/96`), IPv4-compatible
+  (`::/96`) and site-local (`fec0::/10`) addresses as public (#193).
+- Redaction: deeply nested JSON bodies are dropped instead of raising
+  `RecursionError` out of the capture path (#201); `pass`, `passcode`,
+  `passphrase`, `pw`, `ssn`, `bearer` and `access_key` names are redacted (#202).
 - `waf_detect`: the `x-cache`/`x-served-by`/`x-powered-by` body patterns no longer
   go quadratic (they scanned to the end of a 1 MiB body per occurrence), header
   values are bounded before matching, and a bogus server charset no longer raises
