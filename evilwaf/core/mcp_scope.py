@@ -51,8 +51,12 @@ def extract_host(target: str) -> str:
             pass
 
     candidate = raw if "//" in raw else f"//{raw}"
-    parsed = urlparse(candidate)
-    host = parsed.hostname or ""
+    try:
+        parsed = urlparse(candidate)
+        host = parsed.hostname or ""
+    except ValueError as exc:
+        # e.g. a netloc that is not NFKC-stable.
+        raise ScopeError(f"target {target!r} is not a valid URL: {exc}") from exc
     if not host:
         raise ScopeError(f"could not determine host from target {target!r}")
     return _normalize_host(host)

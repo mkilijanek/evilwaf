@@ -2,6 +2,11 @@ import re
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass, field
 
+# Header values are attacker-controlled; bound what the regexes scan so a
+# leading `.*` cannot go quadratic on an oversized value.
+_HEADER_MATCH_MAX = 1024
+
+
 @dataclass
 class WAFSignature:
     name: str
@@ -300,7 +305,7 @@ class WAFDetector:
                     r'fastly',
                     r'x-fastly-',
                     r'fastly-',
-                    r'x-served-by.*fastly'
+                    r'x-served-by[^\n]{0,200}fastly'
                 ],
                 headers={
                     'X-Fastly-Request-ID': r'.*',
@@ -315,7 +320,7 @@ class WAFDetector:
                 patterns=[
                     r'cloudfront',
                     r'x-amz-cf-',
-                    r'x-cache.*cloudfront'
+                    r'x-cache[^\n]{0,200}cloudfront'
                 ],
                 headers={
                     'X-Amz-Cf-Id': r'.*',
@@ -495,7 +500,7 @@ class WAFDetector:
                 patterns=[
                     r'varnish',
                     r'x-varnish',
-                    r'x-cache.*varnish'
+                    r'x-cache[^\n]{0,200}varnish'
                 ],
                 headers={
                     'Server': r'varnish',
@@ -628,7 +633,7 @@ class WAFDetector:
                 patterns=[
                     r'wildfly',
                     r'jboss',
-                    r'x-powered-by.*wildfly'
+                    r'x-powered-by[^\n]{0,200}wildfly'
                 ],
                 headers={
                     'Server': r'wildfly|jboss',
@@ -756,7 +761,7 @@ class WAFDetector:
         for header_name, header_pattern in signature.headers.items():
             for actual_header, actual_value in headers.items():
                 if header_name.lower() in actual_header.lower():
-                    if re.search(header_pattern, actual_value, re.IGNORECASE):
+                    if re.search(header_pattern, actual_value[:_HEADER_MATCH_MAX], re.IGNORECASE):
                         return True
         
         return False
@@ -771,7 +776,7 @@ class WAFDetector:
         for header_name, header_pattern in signature.headers.items():
             for actual_header, actual_value in headers.items():
                 if header_name.lower() in actual_header.lower():
-                    if re.search(header_pattern, actual_value, re.IGNORECASE):
+                    if re.search(header_pattern, actual_value[:_HEADER_MATCH_MAX], re.IGNORECASE):
                         return True
         
         return False

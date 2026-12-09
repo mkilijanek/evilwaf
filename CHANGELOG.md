@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redaction: deeply nested JSON bodies are dropped instead of raising
   `RecursionError` out of the capture path (#201); `pass`, `passcode`,
   `passphrase`, `pw`, `ssn`, `bearer` and `access_key` names are redacted (#202).
+- `waf_detect`: the `x-cache`/`x-served-by`/`x-powered-by` body patterns no longer
+  go quadratic (they scanned to the end of a 1 MiB body per occurrence), header
+  values are bounded before matching, and a bogus server charset no longer raises
+  (#186, #192).
+- `origin_hunt_start` no longer leaves a zombie "running" hunt when its arguments
+  are rejected, which used to exhaust the hunt cap until restart (#187).
+- MCP stdio/HTTP: deeply nested JSON, invalid UTF-8 and huge integers get a
+  parse error instead of killing the loop or dropping the connection (#190); the
+  HTTP request log escapes control characters (#191).
+- `_float_arg` rejects NaN/inf, and `extract_host` raises `ScopeError` rather
+  than `ValueError` for NFKC-unsafe hosts (#192).
 - Upstream proxy liveness fails closed (#166). When none of the configured proxies answers a connection through to the probe target, `ProxyRotator` raises instead of keeping the unverified list. The target is `check.torproject.org:443` by default; `EVILWAF_PROXY_PROBE=host:port` (or `probe_target=`) changes it and `off` skips the probe. Proxies are probed concurrently.
 - Tor control hardening (#167). The control password is sent only to a port that answers `PROTOCOLINFO` like Tor, so another local listener on 9051-9069 never receives it; port and proxy probing is concurrent (start-up was up to ~100 s with Tor absent); rotation is serialised so concurrent callers cannot skip the rate limit, and the shared counters are read under the lock.
 - `--tor-password-file` and `EVILWAF_TOR_PASSWORD` supply the Tor control password without exposing it in `ps` (#168). `--tor-password` still works but warns; a group/world-readable password file warns too.
