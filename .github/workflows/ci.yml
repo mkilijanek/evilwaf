@@ -6,6 +6,10 @@ on:
       - '**'
   pull_request:
 
+# Nothing here writes to the repository, so the default token needs no more.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -30,8 +34,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.lock
+          python -m pip install pip==26.3
+          pip install --require-hashes -r requirements.lock
           pip install coverage
 
       - name: Run tests with coverage
@@ -60,7 +64,7 @@ jobs:
 
       - name: Install quality tools
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install pip==26.3
           pip install -r requirements-dev.txt
 
       - name: Lint (Ruff)
@@ -104,8 +108,8 @@ jobs:
 
       - name: Install dependencies and pip-audit
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.lock
+          python -m pip install pip==26.3
+          pip install --require-hashes -r requirements.lock
           pip install -r requirements-dev.txt
 
       - name: Audit Python dependencies
@@ -126,8 +130,8 @@ jobs:
 
       - name: Install locked dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.lock
+          python -m pip install pip==26.3
+          pip install --require-hashes -r requirements.lock
 
       - name: Contract tests against the real packages (stubs disabled)
         env:
@@ -148,7 +152,7 @@ jobs:
 
       - name: Install uv
         run: |
-          python -m pip install --upgrade pip
+          python -m pip install pip==26.3
           pip install -r requirements-dev.txt
 
       - name: Verify requirements.lock is consistent with requirements.in
@@ -169,8 +173,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.lock
+          python -m pip install pip==26.3
+          pip install --require-hashes -r requirements.lock
 
       - name: Start local origin
         run: |
