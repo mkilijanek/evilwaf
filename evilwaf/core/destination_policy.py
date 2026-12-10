@@ -206,3 +206,57 @@ class DestinationPolicy:
                 continue
             return response
         raise DestinationDenied(f"more than {max_redirects} redirects")
+
+
+def pinned_session(policy: "DestinationPolicy") -> Any:
+    """A ``requests`` session that connects only to addresses ``policy`` vetted.
+
+    ``check_url`` vets the resolved addresses, but ``requests`` would then
+    resolve the name *again*, so a short-TTL record can flip to an internal
+    address between check and connect (DNS rebinding). Here every TCP
+    connection goes through ``policy.create_connection``, which resolves,
+    vets and connects in one step; TLS still uses the original hostname for
+    SNI and certificate checks. ``trust_env`` is off so ``HTTP(S)_PROXY`` and
+    ``.netrc`` cannot redirect the request around the policy.
+    """
+    import requests
+    from requests.adapters import HTTPAdapter
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+    from urllib3.poolmanager import PoolManager
+
+    def _connect(conn: Any) -> socket.socket:
+        timeout = conn.timeout if isinstance(conn.timeout, (int, float)) else 10.0
+        return policy.create_connection(conn._dns_host, conn.port, float(timeout))
+
+    class _PinnedHTTP(HTTPConnection):  # type: ignore[misc]
+        def _new_conn(self) -> socket.socket:
+            return _connect(self)
+
+    class _PinnedHTTPS(HTTPSConnection):  # type: ignore[misc]
+        def _new_conn(self) -> socket.socket:
+            return _connect(self)
+
+    class _HTTPPool(HTTPConnectionPool):  # type: ignore[misc]
+        ConnectionCls = _PinnedHTTP
+
+    class _HTTPSPool(HTTPSConnectionPool):  # type: ignore[misc]
+        ConnectionCls = _PinnedHTTPS
+
+    class _Adapter(HTTPAdapter):
+        def init_poolmanager(
+            self, connections: int, maxsize: int, block: bool = False, **kw: Any
+        ) -> None:
+            self.poolmanager = PoolManager(
+                num_pools=connections, maxsize=maxsize, block=block, **kw
+            )
+            self.poolmanager.pool_classes_by_scheme = {
+                "http": _HTTPPool,
+                "https": _HTTPSPool,
+            }
+
+    session = requests.Session()
+    session.trust_env = False
+    session.mount("http://", _Adapter())
+    session.mount("https://", _Adapter())
+    return session

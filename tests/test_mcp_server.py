@@ -635,7 +635,10 @@ class WAFToolTest(unittest.TestCase):
     def test_detect_reports_findings(self):
         server, _ = make_server()
         module, _ = self._fake_requests()
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertFalse(is_error)
         self.assertEqual(payload["url"], f"https://{IN_SCOPE}")
@@ -648,7 +651,10 @@ class WAFToolTest(unittest.TestCase):
         module, _ = self._fake_requests(
             status=200, headers={"Content-Type": "text/html"}, body="ok", cookies={}
         )
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             _, payload = call_tool(
                 server, "waf_detect", {"target": f"http://{IN_SCOPE}/login"}
             )
@@ -658,7 +664,10 @@ class WAFToolTest(unittest.TestCase):
     def test_detect_surfaces_request_failure(self):
         server, _ = make_server()
         module, _ = self._fake_requests(raise_exc="connection refused")
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertTrue(is_error)
         self.assertIn("failed", payload["error"])
@@ -668,7 +677,10 @@ class WAFToolTest(unittest.TestCase):
         server, _ = make_server()
         big = "A" * (ms.WAF_DETECT_MAX_BYTES + 500)
         module, _ = self._fake_requests(status=200, headers={}, body=big, cookies={})
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertFalse(is_error)
         self.assertTrue(module.stream)
@@ -687,7 +699,10 @@ class WAFToolTest(unittest.TestCase):
             return resp
 
         module.get = get
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertFalse(is_error)
         self.assertEqual(payload["status_code"], 200)
@@ -695,14 +710,20 @@ class WAFToolTest(unittest.TestCase):
     def test_detect_small_body_is_not_flagged_truncated(self):
         server, _ = make_server()
         module, _ = self._fake_requests(status=200, headers={}, body="ok", cookies={})
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             _, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertFalse(payload["body_truncated"])
 
     def test_detect_survives_a_body_read_failure(self):
         server, _ = make_server()
         module, _ = self._fake_requests(body=OSError("reset"))
-        with mock.patch.dict(sys.modules, {"requests": module}):
+        with mock.patch.dict(sys.modules, {"requests": module}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=module: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": IN_SCOPE})
         self.assertFalse(is_error)
         self.assertEqual(payload["status_code"], 403)

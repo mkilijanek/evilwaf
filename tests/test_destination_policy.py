@@ -348,7 +348,10 @@ class McpWiringTest(unittest.TestCase):
 
         mod.get = get
         server, _ = make_server()
-        with mock.patch.dict(sys.modules, {"requests": mod}):
+        with mock.patch.dict(sys.modules, {"requests": mod}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=mod: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": "target.test"})
         self.assertTrue(is_error)
         self.assertIn("refused destination", payload["error"])
@@ -369,7 +372,10 @@ class McpWiringTest(unittest.TestCase):
         )
         from tests.test_mcp_server import call_tool
 
-        with mock.patch.dict(sys.modules, {"requests": mod}):
+        with mock.patch.dict(sys.modules, {"requests": mod}), mock.patch(
+            "evilwaf.core.mcp_server.pinned_session",
+            lambda policy, _m=mod: types.SimpleNamespace(get=_m.get),
+        ):
             is_error, payload = call_tool(server, "waf_detect", {"target": "target.test"})
         self.assertTrue(is_error)
         self.assertIn("non-public", payload["error"])

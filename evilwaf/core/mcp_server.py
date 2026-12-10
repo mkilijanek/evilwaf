@@ -35,7 +35,11 @@ from collections import OrderedDict
 from typing import Any, Callable, Dict, List, Optional, TextIO, Tuple
 
 from evilwaf.core.managed_storage import ManagedStorage, StoragePolicyError
-from evilwaf.core.destination_policy import DestinationDenied, DestinationPolicy
+from evilwaf.core.destination_policy import (
+    DestinationDenied,
+    DestinationPolicy,
+    pinned_session,
+)
 from evilwaf.core.mcp_scope import ScopeError, TargetScope, load_scope_from_env
 from evilwaf.core.models import REQUEST_ID_HEADER
 
@@ -1872,9 +1876,10 @@ class EvilWAFMCPServer:
 
         url = target if "//" in target else f"https://{target}"
         detector = WAFDetector()
+        session = pinned_session(self._policy)
         try:
             response = self._policy.follow_redirects(
-                lambda u, **kw: requests.get(u, stream=True, **kw), url, timeout=10
+                lambda u, **kw: session.get(u, stream=True, **kw), url, timeout=10
             )
         except DestinationDenied as exc:
             raise ToolError(f"authorization scope refused destination: {exc}") from exc
