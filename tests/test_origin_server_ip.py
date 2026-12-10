@@ -193,9 +193,13 @@ class OriginScannersTest(unittest.IsolatedAsyncioTestCase):
         zone = mock.Mock()
         zone.nodes = {"a": node}
         with mock.patch.object(o.dns.zone, "from_xfr", return_value=zone):
-            with mock.patch.object(o.dns.query, "xfr", return_value=object()):
-                out2 = s._check_zone_transfer()
-                self.assertIn("1.1.1.1", out2)
+            with mock.patch.object(o.socket, "gethostbyname", return_value="8.8.8.8"):
+                with mock.patch.object(o.dns.query, "xfr", return_value=object()) as xfr:
+                    out2 = s._check_zone_transfer()
+                    self.assertIn("1.1.1.1", out2)
+                    # xfr needs an address; passing the NS hostname raised
+                    # ValueError and silently disabled this source.
+                    self.assertEqual(xfr.call_args.args[0], "8.8.8.8")
 
     async def test_cloud_and_http_header_internal_methods(self):
         c = o.CloudProviderLeakScanner("example.com")

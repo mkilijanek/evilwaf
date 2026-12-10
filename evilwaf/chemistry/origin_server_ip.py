@@ -17,7 +17,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable, Dict, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 from urllib.request import Request, urlopen
 
 import dns.query
@@ -323,10 +323,14 @@ class ReconReport:
     def add(self, result: OriginResult) -> None:
         existing = {r.ip: r for r in self.origin_candidates}
         if result.ip not in existing:
+            result.details = {**result.details, "sources": [result.source]}
             self.origin_candidates.append(result)
         else:
             ex = existing[result.ip]
-            ex.cross_source_count += 1
+            known = ex.details.get("sources") or [ex.source]
+            # Count distinct scanners, not rows: one scanner can emit many.
+            if result.source.split(":")[0] not in {s.split(":")[0] for s in known}:
+                ex.cross_source_count += 1
             if result.confidence > ex.confidence:
                 ex.confidence = result.confidence
             ex.details.update(result.details)
@@ -341,7 +345,7 @@ class ReconReport:
                 ex.asn = result.asn
             if result.org and not ex.org:
                 ex.org = result.org
-            sources = ex.details.get("sources", [])
+            sources = list(known)
             if result.source not in sources:
                 sources.append(result.source)
             ex.details["sources"] = sources
@@ -382,19 +386,33 @@ class ReconReport:
         return [r for r in self.origin_candidates if r.confidence >= ConfidenceLevel.HIGH.value]
 
 
+def _networks(ranges: Iterable[str]) -> list:
+    """Parse CIDR strings, skipping unparseable ones.
+
+    strict=False tolerates host bits (the built-in table had 2600:1480::/24).
+    One bad entry used to raise inside the lookup and be swallowed as "not a
+    WAF address", which silently disabled every range after it.
+    """
+    nets = []
+    for r in ranges:
+        try:
+            nets.append(ipaddress.ip_network(r, strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
 def _is_waf_ip(ip: str, extra_ranges: Optional[list[str]] = None) -> tuple[bool, WAFVendor]:
     try:
         addr = ipaddress.ip_address(ip)
-        for vendor, ranges in WAF_IP_RANGES.items():
-            if any(addr in ipaddress.ip_network(r) for r in ranges):
-                return True, vendor
-        if extra_ranges:
-            for r in extra_ranges:
-                if addr in ipaddress.ip_network(r):
-                    return True, WAFVendor.UNKNOWN
-        return False, WAFVendor.UNKNOWN
     except ValueError:
         return False, WAFVendor.UNKNOWN
+    for vendor, ranges in WAF_IP_RANGES.items():
+        if any(addr in net for net in _networks(ranges)):
+            return True, vendor
+    if extra_ranges and any(addr in net for net in _networks(extra_ranges)):
+        return True, WAFVendor.UNKNOWN
+    return False, WAFVendor.UNKNOWN
 
 
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
@@ -808,8 +826,15 @@ class DNSHistoryScanner:
                     []
                 )
                 for rec in records:
+                    # VirusTotal v3 nests the address under attributes.
+                    attrs = rec.get("attributes") or {}
                     for val in rec.get("values", [rec]):
-                        ip = val.get("ip") or val.get("address") or ""
+                        ip = (
+                            val.get("ip")
+                            or val.get("address")
+                            or attrs.get("ip_address")
+                            or ""
+                        )
                         if ip and not _is_private_ip(ip):
                             ips.append(ip)
             except Exception:
@@ -966,16 +991,29 @@ class SubdomainEnumerator:
                 subs.extend(self._parse_passive(resp))
         return list(set(subs))
 
+    def _wildcard_ip(self) -> Optional[str]:
+        """Answer for a name that cannot exist, or None if there is no wildcard."""
+        try:
+            return socket.gethostbyname(f"nonexistent-{int(time.time())}.{self.domain}")
+        except socket.gaierror:
+            return None
+
     async def scan(self) -> list[OriginResult]:
         passive  = await self._passive_enum()
         all_subs = list(set(_SUBDOMAIN_WORDLIST + passive))
         loop     = asyncio.get_event_loop()
+        wildcard = await loop.run_in_executor(None, self._wildcard_ip)
         with BoundedExecutor(max_workers=100) as ex:
             resolved = await asyncio.gather(
                 *[loop.run_in_executor(ex, self._resolve, s) for s in all_subs],
                 return_exceptions=True,
             )
-        return [r for r in resolved if isinstance(r, OriginResult)]
+        # With a wildcard record every wordlist entry resolves to the same
+        # address; that says nothing about an origin.
+        return [
+            r for r in resolved
+            if isinstance(r, OriginResult) and r.ip != wildcard
+        ]
 
 
 class DNSMisconfigurationScanner:
@@ -1018,8 +1056,13 @@ class DNSMisconfigurationScanner:
         try:
             for ns in self.resolver.resolve(self.domain, "NS"):
                 try:
+                    # dns.query.xfr takes an address; a hostname raised
+                    # ValueError, swallowed below, so this source never fired.
+                    ns_ip = socket.gethostbyname(str(ns.target).rstrip("."))
+                    if _is_private_ip(ns_ip):
+                        continue
                     zone = dns.zone.from_xfr(
-                        dns.query.xfr(str(ns.target), self.domain, timeout=5)
+                        dns.query.xfr(ns_ip, self.domain, timeout=5)
                     )
                     for _, node in zone.nodes.items():
                         for rdataset in node.rdatasets:
@@ -1446,23 +1489,27 @@ class CrossSourceCorrelator:
     def __init__(self, verifier: OriginVerifier, min_sources: int = 2):
         self._verifier    = verifier
         self._min_sources = min_sources
-        self._seen: Dict[str, int]  = defaultdict(int)
+        self._seen: Dict[str, set] = defaultdict(set)
+        self._verified: set = set()
         self._lock = asyncio.Lock()
 
     async def feed(self, results: list[OriginResult], report: ReconReport) -> list[OriginResult]:
         newly_verified: list[OriginResult] = []
         async with self._lock:
             for r in results:
-                self._seen[r.ip] += 1
+                # Distinct source families, not result rows: one scanner
+                # emitting ten rows is still one source.
+                self._seen[r.ip].add(r.source.split(":")[0])
                 report.add(r)
 
-            for ip, count in self._seen.items():
-                if count >= self._min_sources:
+            for ip, families in self._seen.items():
+                if len(families) >= self._min_sources and ip not in self._verified:
                     candidate = next(
                         (c for c in report.origin_candidates if c.ip == ip and not c.has_evidence),
                         None,
                     )
                     if candidate:
+                        self._verified.add(ip)
                         newly_verified.append(candidate)
 
         if newly_verified:
@@ -1484,7 +1531,7 @@ class CrossSourceCorrelator:
                         # Only a certificate match is evidence; HTTP
                         # reachability alone earns no confidence.
                         bonus = 0.15
-                        cross_bonus     = min(self._seen[c.ip] * 0.05, 0.20)
+                        cross_bonus     = min(len(self._seen[c.ip]) * 0.05, 0.20)
                         c.confidence    = min(c.confidence + bonus + cross_bonus, 1.0)
                     report._update_best()
 
@@ -1603,7 +1650,11 @@ class OriginServerIPHunter:
                         scanner.scan(),
                         timeout=self._scanner_timeout,
                     )
-                found = len(results or [])
+                results = [
+                    r for r in (results or [])
+                    if not _is_waf_ip(r.ip, self._extra_waf_ranges)[0]
+                ]
+                found = len(results)
                 await self._correlator.feed(results, self._report)
             except asyncio.TimeoutError:
                 outcome = "timeout"

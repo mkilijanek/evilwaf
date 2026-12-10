@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Origin hunt: zone transfer now resolves the nameserver to an address (it passed a hostname to `dns.query.xfr` and never fired); VirusTotal v3 `attributes.ip_address` is parsed; wildcard-DNS answers are dropped from subdomain brute-force; cross-source counts and `details["sources"]` count distinct scanners, and a correlated IP is verified once; `extra_waf_ranges` is honoured (#211).
+- `_is_waf_ip` no longer fails open on a malformed range: the built-in `2600:1480::/24` has host bits set and used to raise inside the lookup, silently disabling every later vendor range and `extra_waf_ranges`.
+- Release image: build and scan before pushing, with the same Trivy config and `.trivyignore` as the smoke job, so a failing scan can no longer leave a vulnerable `latest` published (#213).
 - Origin hunt: the SSL-cert, CNAME-chain, SPF, header-leak, cloud, Shodan and ASN scanners now drop non-global addresses (127.0.0.1, 10/8, 100.64/10, ...) before reporting or probing them, so `--auto-hunt` can no longer offer a loopback address as the origin (#209).
 - CLI: the headless request log and the Active Techniques panel keep updating after the record buffer is full. They tail a monotonic `RecordStore.records_since()` counter instead of comparing buffer lengths, which stop growing at the cap (#208).
 - HTTP/2: request and response trailers (gRPC `grpc-status`) are forwarded instead
