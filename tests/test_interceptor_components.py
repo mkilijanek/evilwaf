@@ -104,6 +104,8 @@ class InterceptorComponentTest(unittest.TestCase):
         self.assertTrue(inter._is_waf_block(403))
         self.assertFalse(inter._is_waf_block(200))
         self.assertEqual(len(inter.get_records()), 1)
+        new, seq = inter.get_records_since(0)
+        self.assertEqual((len(new), seq), (1, 1))
         inter.clear_records()
         self.assertEqual(inter.get_records(), [])
 

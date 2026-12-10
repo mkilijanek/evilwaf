@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- Origin hunt: the SSL-cert, CNAME-chain, SPF, header-leak, cloud, Shodan and ASN scanners now drop non-global addresses (127.0.0.1, 10/8, 100.64/10, ...) before reporting or probing them, so `--auto-hunt` can no longer offer a loopback address as the origin (#209).
+- CLI: the headless request log and the Active Techniques panel keep updating after the record buffer is full. They tail a monotonic `RecordStore.records_since()` counter instead of comparing buffer lengths, which stop growing at the cap (#208).
 - HTTP/2: request and response trailers (gRPC `grpc-status`) are forwarded instead
   of being dropped and the stream ended with an empty DATA frame (#199).
 - HTTP/2: when the origin sends GOAWAY, in-flight streams are failed at once (a

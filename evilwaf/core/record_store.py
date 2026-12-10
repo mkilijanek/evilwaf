@@ -62,6 +62,7 @@ class RecordStore:
         self.budget_evicted = 0
         self.buffer: Deque[ProxyRecord] = deque(maxlen=max(1000, record_limit))
         self.buffer_lock = threading.Lock()
+        self._appended = 0  # monotonic; the deque length plateaus at its cap
         self.metrics_lock = threading.Lock()
         self.started_at = time.time()
         self.total_records = 0
@@ -236,6 +237,7 @@ class RecordStore:
                 self.budget_evicted += 1
                 evicted.append(oldest)
             self.buffer.append(stored)
+            self._appended += 1
             self._buffer_bytes += size
         # Disk work happens off the buffer lock, on the writer thread.
         for oldest in evicted:
@@ -257,6 +259,18 @@ class RecordStore:
     def get_records(self) -> List[ProxyRecord]:
         with self.buffer_lock:
             return list(self.buffer)
+
+    def records_since(self, after: int) -> "tuple[List[ProxyRecord], int]":
+        """Records appended after sequence ``after``, and the new sequence.
+
+        A bounded buffer stops growing once full, so callers that tail it by
+        comparing lengths go silent; this counter keeps increasing. Records
+        already evicted before the caller looked are skipped, not replayed.
+        """
+        with self.buffer_lock:
+            seq = self._appended
+            count = min(max(0, seq - after), len(self.buffer))
+            return (list(self.buffer)[-count:] if count else []), seq
 
     def clear(self):
         with self.buffer_lock:
