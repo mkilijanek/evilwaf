@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `waf_detect` fetches through a session pinned to the policy-vetted address (`destination_policy.pinned_session`): every TCP connection resolves, vets and connects in one step, so a short-TTL DNS answer cannot flip to an internal address between the scope check and the request; redirect hops are covered the same way. `trust_env` is off so `HTTP(S)_PROXY` cannot route around the policy (#188).
 - Origin hunt: zone transfer now resolves the nameserver to an address (it passed a hostname to `dns.query.xfr` and never fired); VirusTotal v3 `attributes.ip_address` is parsed; wildcard-DNS answers are dropped from subdomain brute-force; cross-source counts and `details["sources"]` count distinct scanners, and a correlated IP is verified once; `extra_waf_ranges` is honoured (#211).
 - `_is_waf_ip` no longer fails open on a malformed range: the built-in `2600:1480::/24` has host bits set and used to raise inside the lookup, silently disabling every later vendor range and `extra_waf_ranges`.
 - Release image: build and scan before pushing, with the same Trivy config and `.trivyignore` as the smoke job, so a failing scan can no longer leave a vulnerable `latest` published (#213).
