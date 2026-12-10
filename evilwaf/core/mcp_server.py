@@ -123,6 +123,10 @@ class ProxySession:
 
 
 MAX_HUNTS = 4
+# Largest response body the request probe reads; it only reports a length.
+REQUEST_READ_MAX_BYTES = 1024 * 1024
+# A synchronous origin_hunt with no deadline argument used to run unbounded.
+DEFAULT_HUNT_DEADLINE = 900.0
 # waf_detect only needs headers plus enough body to match signatures; an
 # in-scope host answering with gigabytes must not exhaust memory.
 WAF_DETECT_MAX_BYTES = 1024 * 1024
@@ -226,6 +230,17 @@ class HuntRun:
         if self.finished_at is not None:
             return "cancelled" if self.cancelled and self.report is None else "complete"
         return "running"
+
+
+def _drain(response: Any, limit: int = REQUEST_READ_MAX_BYTES) -> "tuple[int, bool]":
+    """Count up to ``limit`` body bytes; a hostile server must not fill memory."""
+    total = 0
+    while total <= limit:
+        chunk = response.read(min(65536, limit + 1 - total))
+        if not chunk:
+            return total, False
+        total += len(chunk)
+    return limit, True
 
 
 class ToolError(Exception):
@@ -415,7 +430,8 @@ class EvilWAFMCPServer:
         self._hunts: "OrderedDict[str, HuntRun]" = OrderedDict()
         self._hunt_seq = 0
         self._notification_sink = notification_sink
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._sync_hunts = 0
         self._initialized = False
 
         self._handlers: Dict[str, Callable[[Dict[str, Any]], Any]] = {
@@ -569,8 +585,10 @@ class EvilWAFMCPServer:
                 "mimeType": "application/json",
             }
         ]
-        single = len(self._sessions) == 1
-        for session in self._sessions.values():
+        with self._lock:
+            live = list(self._sessions.values())
+        single = len(live) == 1
+        for session in live:
             # With one session the short URIs are unambiguous and match the
             # single-session docs. With several, every URI names its session so
             # a listed URI is never ambiguous.
@@ -1470,24 +1488,25 @@ class EvilWAFMCPServer:
         which proxy the caller meant.
         """
         session_id = _str_arg(args, "session_id", required=False)
-        if session_id:
-            session = self._sessions.get(session_id)
-            if session is None:
-                known = sorted(self._sessions) or ["none"]
+        with self._lock:
+            if session_id:
+                session = self._sessions.get(session_id)
+                if session is None:
+                    known = sorted(self._sessions) or ["none"]
+                    raise ToolError(
+                        f"unknown session_id {session_id!r}; open sessions: "
+                        f"{', '.join(known)}"
+                    )
+                return session
+            if not self._sessions:
+                raise ToolError("no proxy session; call proxy_start first")
+            if len(self._sessions) > 1:
                 raise ToolError(
-                    f"unknown session_id {session_id!r}; open sessions: "
-                    f"{', '.join(known)}"
+                    f"{len(self._sessions)} proxy sessions are open "
+                    f"({', '.join(sorted(self._sessions))}); pass session_id to say "
+                    "which one"
                 )
-            return session
-        if not self._sessions:
-            raise ToolError("no proxy session; call proxy_start first")
-        if len(self._sessions) > 1:
-            raise ToolError(
-                f"{len(self._sessions)} proxy sessions are open "
-                f"({', '.join(sorted(self._sessions))}); pass session_id to say "
-                "which one"
-            )
-        return next(iter(self._sessions.values()))
+            return next(iter(self._sessions.values()))
 
     def _active_interceptor(self, args: Optional[Dict[str, Any]] = None) -> Any:
         return self._resolve_session(args or {}).interceptor
@@ -1724,15 +1743,16 @@ class EvilWAFMCPServer:
         status: Optional[int] = None
         error: Optional[str] = None
         length = 0
+        truncated = False
         try:
             with opener.open(request, timeout=timeout) as response:
                 status = int(response.status)
-                length = len(response.read())
+                length, truncated = _drain(response)
         except urllib.error.HTTPError as exc:
             # A 403 from a WAF is the signal under test, not a failure.
             status = int(exc.code)
             try:
-                length = len(exc.read())
+                length, truncated = _drain(exc)
             except Exception:
                 length = 0
         except Exception as exc:
@@ -1741,6 +1761,7 @@ class EvilWAFMCPServer:
             "request_id": request_id,
             "status_code": status,
             "response_bytes": length,
+            "response_truncated": truncated,
             "elapsed_seconds": round(time.monotonic() - started, 3),
             "transport_error": error,
         }
@@ -2112,9 +2133,10 @@ class EvilWAFMCPServer:
 
     def _tool_origin_hunt_status(self, args: Dict[str, Any]) -> Dict[str, Any]:
         hunt_id = _str_arg(args, "hunt_id")
-        run = self._hunts.get(hunt_id)
-        if run is None:
+        with self._lock:
+            run = self._hunts.get(hunt_id)
             known = sorted(self._hunts) or ["none"]
+        if run is None:
             raise ToolError(
                 f"unknown hunt_id {hunt_id!r}; known hunts: {', '.join(known)}"
             )
@@ -2149,6 +2171,8 @@ class EvilWAFMCPServer:
         return payload
 
     def _tool_origin_hunt_list(self, args: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            runs = list(self._hunts.values())
         hunts = [
             {
                 "hunt_id": r.hunt_id,
@@ -2160,7 +2184,7 @@ class EvilWAFMCPServer:
                     (r.finished_at or time.time()) - r.started_at, 3
                 ),
             }
-            for r in self._hunts.values()
+            for r in runs
         ]
         return {
             "count": len(hunts),
@@ -2177,6 +2201,8 @@ class EvilWAFMCPServer:
         host = self._require_scope(target)
         limit = _int_arg(args, "limit", 10, minimum=1, maximum=100)
         deadline = _float_arg(args, "deadline", 0.0, minimum=0.0, maximum=3600.0)
+        if deadline <= 0:
+            deadline = DEFAULT_HUNT_DEADLINE
         token = args.get("progressToken")
 
         progress: List[Dict[str, Any]] = []
@@ -2198,23 +2224,32 @@ class EvilWAFMCPServer:
         hunter = self._make_hunter(host, args, progress_callback=on_progress)
 
         partial = False
-        if deadline > 0:
 
-            async def bounded() -> Any:
-                try:
-                    return await asyncio.wait_for(hunter.hunt(), timeout=deadline)
-                except asyncio.TimeoutError:
-                    # Returning what the scanners already correlated beats
-                    # raising and discarding it.
-                    return None
+        async def bounded() -> Any:
+            try:
+                return await asyncio.wait_for(hunter.hunt(), timeout=deadline)
+            except asyncio.TimeoutError:
+                # Returning what the scanners already correlated beats
+                # raising and discarding it.
+                return None
 
+        # Synchronous hunts count against the same cap as background ones; each
+        # holds a worker and up to ten scanner threads.
+        with self._lock:
+            if self._sync_hunts >= MAX_HUNTS:
+                raise ToolError(
+                    f"hunt cap reached: {MAX_HUNTS} synchronous hunts already running"
+                )
+            self._sync_hunts += 1
+        try:
             report = asyncio.run(bounded())
-            if report is None:
-                partial = True
-                report = hunter.live_report
-                report.duration = deadline
-        else:
-            report = asyncio.run(hunter.hunt())
+        finally:
+            with self._lock:
+                self._sync_hunts -= 1
+        if report is None:
+            partial = True
+            report = hunter.live_report
+            report.duration = deadline
 
         payload = self._hunt_report_payload(target, host, report, limit, partial)
         payload.update(
