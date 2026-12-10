@@ -1617,6 +1617,9 @@ class Interceptor:
     def get_records(self) -> List[ProxyRecord]:
         return self._record_store.get_records()
 
+    def get_records_since(self, after: int) -> "tuple[List[ProxyRecord], int]":
+        return self._record_store.records_since(after)
+
     def clear_records(self):
         self._record_store.clear()
 

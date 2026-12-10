@@ -886,7 +886,7 @@ class SSLCertificateScanner:
         for ip in resolved:
             if isinstance(ip, str) and ip:
                 is_waf, _ = _is_waf_ip(ip)
-                if not is_waf:
+                if not is_waf and not _is_private_ip(ip):
                     candidate_ips.append(ip)
 
         with BoundedExecutor(max_workers=20) as ex:
@@ -1066,7 +1066,7 @@ class DNSMisconfigurationScanner:
 
             for ip in ip_list:
                 is_waf, _ = _is_waf_ip(ip)
-                if not is_waf:
+                if not is_waf and not _is_private_ip(ip):
                     results.append(OriginResult(
                         ip=ip, source=source, confidence=confidence,
                         details={"method": source},
@@ -1092,7 +1092,7 @@ class CloudProviderLeakScanner:
                             try:
                                 ip = socket.gethostbyname(cname)
                                 is_waf, _ = _is_waf_ip(ip)
-                                if not is_waf:
+                                if not is_waf and not _is_private_ip(ip):
                                     results.append(OriginResult(
                                         ip=ip,
                                         source=f"cloud_leak:cname:{provider}",
@@ -1117,7 +1117,7 @@ class CloudProviderLeakScanner:
                         try:
                             ip = socket.gethostbyname(inc)
                             is_waf, _ = _is_waf_ip(ip)
-                            if not is_waf:
+                            if not is_waf and not _is_private_ip(ip):
                                 results.append(OriginResult(
                                     ip=ip,
                                     source="cloud_leak:spf_include",
@@ -1223,7 +1223,7 @@ class HTTPHeaderLeakScanner:
                 continue
             for ip in ip_list:
                 is_waf, _ = _is_waf_ip(ip)
-                if not is_waf:
+                if not is_waf and not _is_private_ip(ip):
                     results.append(OriginResult(
                         ip=ip,
                         source=f"http_header_leak:{_HTTP_PROBE_PATHS[i]}",
@@ -1314,7 +1314,7 @@ class FaviconHashScanner:
             ips   = await loop.run_in_executor(None, self._search_shodan, fhash)
             for ip in ips:
                 is_waf, _ = _is_waf_ip(ip)
-                if not is_waf:
+                if not is_waf and not _is_private_ip(ip):
                     conf = (ConfidenceLevel.HIGH.value + 0.1
                             if SHODAN_API_KEY
                             else ConfidenceLevel.HIGH.value + 0.05)
@@ -1432,7 +1432,7 @@ class ASNRangeScanner:
                 continue
             for ip in ip_list:
                 is_waf, _ = _is_waf_ip(ip)
-                if not is_waf:
+                if not is_waf and not _is_private_ip(ip):
                     results.append(OriginResult(
                         ip=ip,
                         source=f"asn_range:{asn}",

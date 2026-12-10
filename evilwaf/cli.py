@@ -805,12 +805,12 @@ class EvilWAFOrchestrator:
         last_count = 0
         while self._running:
             try:
-                records = self._server.get_records()
-                if len(records) > last_count:
+                records, seq = self._server.get_records_since(last_count)
+                if records:
                     tls_id   = getattr(self._server._tls_fp,    '_last_identifier', 'N/A') or 'N/A'
                     tcp_prof = getattr(self._server._tcp_manip, '_last_profile',    'N/A') or 'N/A'
                     self._tech_table.add(tls_id, tcp_prof)
-                    last_count = len(records)
+                    last_count = seq
             except Exception:
                 pass
             time.sleep(0.5)
@@ -1041,9 +1041,9 @@ def main():
             rq   = 0
             while True:
                 time.sleep(1)
-                records = orchestrator.server.get_records()
-                if len(records) > last:
-                    for rec in records[last:]:
+                records, seq = orchestrator.server.get_records_since(last)
+                if records:
+                    for rec in records:
                         rq    += 1
                         ts     = time.strftime('%H:%M:%S', time.localtime(rec.request.timestamp))
                         host   = (rec.request.host or "N/A")[:19]
@@ -1052,7 +1052,7 @@ def main():
                         res    = "PASS" if rec.passed else ("BLCK" if rec.blocked else "UNKN")
                         tech   = rec.technique_applied or "N/A"
                         print(f"{str(rq):<6} {host:<20} {ts:<10} {st:<5} {proto:<6} {res:<6} {tech}")
-                    last = len(records)
+                    last = seq
         else:
             tui = EvilWAFTUI(
                 server=orchestrator.server,
