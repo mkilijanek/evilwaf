@@ -82,5 +82,93 @@ class NonGlobalCandidatesTest(unittest.TestCase):
             self.assertEqual(asyncio.run(scanner.scan()), [])
 
 
+
+class HuntCorrelationTest(unittest.TestCase):
+    def test_virustotal_v3_ip_address_attribute_is_parsed(self):
+        scanner = o.DNSHistoryScanner("example.com")
+        body = '{"data": [{"attributes": {"ip_address": "93.184.216.34"}}]}'
+        self.assertEqual(scanner._parse(body, "virustotal"), ["93.184.216.34"])
+
+    def test_wildcard_dns_hits_are_dropped(self):
+        scanner = o.SubdomainEnumerator("example.com")
+
+        def resolve(sub):
+            return o.OriginResult(ip="93.184.216.34", source=f"subdomain_enum:{sub}", confidence=0.5)
+
+        with mock.patch.object(scanner, "_passive_enum", new=mock.AsyncMock(return_value=[])), \
+                mock.patch.object(o, "_SUBDOMAIN_WORDLIST", ["a", "b", "c"]), \
+                mock.patch.object(scanner, "_wildcard_ip", return_value="93.184.216.34"), \
+                mock.patch.object(scanner, "_resolve", side_effect=resolve):
+            self.assertEqual(asyncio.run(scanner.scan()), [])
+
+    def test_one_scanner_emitting_many_rows_is_one_source(self):
+        report = o.ReconReport(target="example.com")
+        verifier = mock.Mock()
+        corr = o.CrossSourceCorrelator(verifier, min_sources=2)
+        rows = [
+            o.OriginResult(ip="93.184.216.34", source=f"subdomain_enum:s{i}.example.com", confidence=0.5)
+            for i in range(5)
+        ]
+        asyncio.run(corr.feed(rows, report))
+        verifier.verify.assert_not_called()
+        cand = report.origin_candidates[0]
+        self.assertEqual(cand.cross_source_count, 1)
+        self.assertEqual(len(corr._seen["93.184.216.34"]), 1)
+
+    def test_correlated_ip_is_verified_once(self):
+        report = o.ReconReport(target="example.com")
+        verifier = mock.Mock()
+        verifier.verify.return_value = (False, False, False)
+        corr = o.CrossSourceCorrelator(verifier, min_sources=2)
+        ip = "93.184.216.34"
+        for src in ("dns_history:a", "ssl_cert:b", "http_header_leak:/"):
+            asyncio.run(corr.feed([o.OriginResult(ip=ip, source=src, confidence=0.5)], report))
+        self.assertEqual(verifier.verify.call_count, 1)
+        self.assertEqual(
+            report.origin_candidates[0].details["sources"],
+            ["dns_history:a", "ssl_cert:b", "http_header_leak:/"],
+        )
+
+    def test_extra_waf_ranges_are_honoured(self):
+        hunter = o.OriginServerIPHunter(
+            "example.com", verify=False, enrich=False, extra_waf_ranges=["93.184.216.0/24"]
+        )
+
+        class Scanner:
+            async def scan(self):
+                return [o.OriginResult(ip="93.184.216.34", source="dns_history:x", confidence=0.5)]
+
+        hunter._scanners = [Scanner()]
+        with mock.patch.object(
+            hunter._waf_resolver, "detect", return_value=(o.WAFVendor.UNKNOWN, [])
+        ):
+            report = asyncio.run(hunter.hunt())
+        self.assertEqual(report.origin_candidates, [])
+
+
+
+class ZoneTransferTest(unittest.TestCase):
+    def test_private_nameserver_is_not_queried(self):
+        scanner = o.DNSMisconfigurationScanner("example.com")
+        ns = SimpleNamespace(target="ns1.example.com.")
+        scanner.resolver = mock.Mock()
+        scanner.resolver.resolve.return_value = [ns]
+        with mock.patch.object(o.socket, "gethostbyname", return_value="10.0.0.53"), \
+                mock.patch.object(o.dns.query, "xfr") as xfr:
+            self.assertEqual(scanner._check_zone_transfer(), [])
+        xfr.assert_not_called()
+
+
+class WafRangeTableTest(unittest.TestCase):
+    def test_malformed_builtin_range_does_not_disable_later_checks(self):
+        # 2600:1480::/24 has host bits set; it used to raise inside the lookup.
+        self.assertTrue(o._is_waf_ip("2600:1400::1")[0])
+        self.assertTrue(o._is_waf_ip("93.184.216.34", ["93.184.216.0/24"])[0])
+
+    def test_bad_extra_range_is_skipped_not_fatal(self):
+        self.assertEqual(o._is_waf_ip("93.184.216.34", ["not-a-cidr"])[0], False)
+        self.assertTrue(o._is_waf_ip("93.184.216.34", ["not-a-cidr", "93.184.216.0/24"])[0])
+
+
 if __name__ == "__main__":
     unittest.main()

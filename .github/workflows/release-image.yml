@@ -40,6 +40,34 @@ jobs:
             type=ref,event=tag
             type=raw,value=latest
 
+      # Build and scan BEFORE anything is published: a failing scan must not
+      # leave a vulnerable `latest` in the registry. A multi-arch image cannot
+      # be --load'ed, so the gate scans the linux/amd64 build; the push below
+      # reuses its layer cache. Same Trivy config as release-image-smoke.yml.
+      - name: Build image for scanning (no push)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: evilwaf:release-candidate
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image before publishing (Trivy)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.trivyignore:/.trivyignore:ro" \
+            aquasec/trivy:0.57.1 image \
+            --severity CRITICAL,HIGH \
+            --ignore-unfixed \
+            --ignorefile /.trivyignore \
+            --exit-code 1 \
+            evilwaf:release-candidate
+
       - name: Build and push
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -50,17 +78,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-
-      - name: Scan pushed image (Trivy)
-        run: |
-          docker run --rm \
-            -v /var/run/docker.sock:/var/run/docker.sock \
-            -v "${HOME}/.docker/config.json:/root/.docker/config.json:ro" \
-            aquasec/trivy:0.57.1 image \
-            --severity CRITICAL,HIGH \
-            --ignore-unfixed \
-            --exit-code 1 \
-            ghcr.io/${{ github.repository }}@${{ steps.build.outputs.digest }}
+          cache-from: type=gha
 
       - name: Install Syft
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
