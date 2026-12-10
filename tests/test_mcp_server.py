@@ -947,7 +947,7 @@ class RotationToolTest(unittest.TestCase):
         server, _ = make_server()
         fake = mock.Mock()
         fake.rotate.return_value = (object(), "chrome_120")
-        fake.get_session.return_value = object()
+        fake.get_session.return_value = (object(), "safari_17")
         with mock.patch("evilwaf.chemistry.tls_rotator.TLSFingerprinter", return_value=fake):
             _, payload = call_tool(server, "rotation_rotate", {"layer": "tls"})
             self.assertEqual(payload["profile"], "chrome_120")

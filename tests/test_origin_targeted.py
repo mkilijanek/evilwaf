@@ -20,9 +20,9 @@ class OriginTargetedTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(o._is_waf_ip("8.8.8.8"), (False, o.WAFVendor.UNKNOWN))
         self.assertTrue(o._is_private_ip("bad"))
 
-        with mock.patch.object(o, "urlopen", side_effect=Exception("x")):
+        with mock.patch.object(o, "_open_url", side_effect=Exception("x")):
             self.assertIsNone(o._fetch_url("https://example.com"))
-        with mock.patch.object(o, "urlopen", side_effect=Exception("x")):
+        with mock.patch.object(o, "_open_url", side_effect=Exception("x")):
             self.assertIsNone(
                 o._fetch_url("https://example.com", headers={"X": "1"}, auth=("a", "b"))
             )

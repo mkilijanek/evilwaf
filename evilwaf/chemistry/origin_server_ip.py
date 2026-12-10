@@ -18,7 +18,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse as _urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 import dns.query
 import dns.resolver
@@ -456,6 +457,26 @@ def _extract_ips(text: str) -> list[str]:
     return [ip for ip in set(re.findall(pat, text)) if not _is_private_ip(ip)]
 
 
+_FETCH_MAX_BYTES = 5 * 1024 * 1024
+_CREDENTIAL_HEADERS = ("authorization", "x-api-key", "key", "apikey", "cookie")
+
+
+class _SameHostRedirects(HTTPRedirectHandler):
+    """Follow redirects, but never carry credentials to a different host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _urlparse(newurl).hostname != _urlparse(req.full_url).hostname:
+            for name in list(new.headers):
+                if name.lower() in _CREDENTIAL_HEADERS:
+                    del new.headers[name]
+        return new
+
+
+def _open_url(req: Request, timeout: float) -> Any:
+    return build_opener(_SameHostRedirects).open(req, timeout=timeout)
+
+
 def _fetch_url(
     url: str,
     timeout: int = 10,
@@ -474,8 +495,9 @@ def _fetch_url(
         hdrs["Authorization"] = f"Basic {token}"
     try:
         req = Request(url, headers=hdrs)
-        with urlopen(req, timeout=timeout) as resp:
-            return resp.read().decode(errors="ignore")
+        with _open_url(req, timeout) as resp:
+            # Bounded: these are third-party responses and are held in memory.
+            return resp.read(_FETCH_MAX_BYTES).decode(errors="ignore")
     except Exception:
         return None
 

@@ -2335,7 +2335,10 @@ class EvilWAFMCPServer:
 
         tls = TLSFingerprinter()
         if profile:
-            _session, name = tls.get_session(profile), profile
+            try:
+                _session, name = tls.get_session(profile)
+            except ValueError as exc:
+                raise ToolError(str(exc)) from exc
         else:
             _session, name = tls.rotate()
         return {"layer": "tls", "rotated": True, "profile": name}

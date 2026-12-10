@@ -13,5 +13,7 @@ tests
 docs
 media
 benchmarks
+ca_certs
+output
 *.md
 !README.md

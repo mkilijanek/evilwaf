@@ -40,13 +40,13 @@ class OriginHelpersTest(unittest.TestCase):
             def __exit__(self, exc_type, exc, tb):
                 return False
 
-            def read(self):
+            def read(self, n=-1):
                 return b"ok"
 
-        with mock.patch.object(o, "urlopen", return_value=Resp()):
+        with mock.patch.object(o, "_open_url", return_value=Resp()):
             self.assertEqual(o._fetch_url("http://x"), "ok")
 
-        with mock.patch.object(o, "urlopen", side_effect=Exception("x")):
+        with mock.patch.object(o, "_open_url", side_effect=Exception("x")):
             self.assertIsNone(o._fetch_url("http://x"))
 
         with mock.patch.object(o.socket, "gethostbyname", return_value="8.8.8.8"):
