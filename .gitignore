@@ -12,6 +12,8 @@ htmlcov/
 .mypy_cache/
 .ruff_cache/
 
+ca_certs/
+output/
 build/
 dist/
 *.egg-info/

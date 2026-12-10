@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import asyncio
 import os
 import signal
@@ -244,10 +245,14 @@ def _hunt_origin_ip_verbose(target: str) -> Optional[str]:
     return None
 
 
-def _ask_connect_proxy(ip: str) -> bool:
+def _ask_connect_proxy(ip: str) -> Optional[bool]:
+    """True/False for an answer; None when nobody could answer (stdin closed)."""
     print(f"[?] Use {ip} as origin IP for bypass? [y/n]: ", end="", flush=True)
     try:
         return input().strip().lower() == "y"
+    except EOFError:
+        print()
+        return None
     except Exception:
         return False
 
@@ -829,7 +834,43 @@ class EvilWAFOrchestrator:
 
 
 def signal_handler(signum: int, frame: Any):
-    sys.exit(0)
+    # Raise instead of exiting so the run loop's KeyboardInterrupt handling
+    # (and its orchestrator.stop()) is reachable for SIGINT and SIGTERM alike.
+    raise KeyboardInterrupt
+
+
+def _port(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if not 1 <= number <= 65535:
+        raise argparse.ArgumentTypeError(f"{number} is outside 1-65535")
+    return number
+
+
+def _positive(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{value!r} is not an integer") from None
+    if number < 1:
+        raise argparse.ArgumentTypeError(f"{number} must be >= 1")
+    return number
+
+
+def check_server_ip(value: str, allow_private: bool = False) -> Optional[str]:
+    """Error text for a bad --server-ip, or None if it is acceptable."""
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return f"--server-ip {value!r} is not an IP address"
+    if not allow_private and not addr.is_global:
+        return (
+            f"--server-ip {value} is not a globally routable address; "
+            "pass --allow-private-origin if that is intended"
+        )
+    return None
 
 
 TOR_PASSWORD_ENV = "EVILWAF_TOR_PASSWORD"
@@ -912,14 +953,16 @@ def main():
 
     parser.add_argument("-t", "--target",          type=str, required=True,  metavar="URL")
     parser.add_argument("--listen-host",           type=str, default="127.0.0.1")
-    parser.add_argument("--listen-port",           type=int, default=8080)
+    parser.add_argument("--listen-port",           type=_port, default=8080)
     parser.add_argument("--enable-tor",            action="store_true")
-    parser.add_argument("--tor-control-port",      type=int, default=9051)
+    parser.add_argument("--tor-control-port",      type=_port, default=9051)
     parser.add_argument("--tor-password",          type=str, default="")
     parser.add_argument("--tor-password-file",     type=str, default=None, metavar="FILE",
                         help=f"Read the TOR control password from FILE (or set {TOR_PASSWORD_ENV})")
-    parser.add_argument("--tor-rotate-every",      type=int, default=1)
+    parser.add_argument("--tor-rotate-every",      type=_positive, default=1)
     parser.add_argument("--server-ip",             type=str, default=None)
+    parser.add_argument("--allow-private-origin",  action="store_true",
+                        help="Accept a non-public --server-ip (lab or internal origin)")
     parser.add_argument("--auto-hunt",             action="store_true")
     parser.add_argument("--upstream-proxy",        type=str, default=None, metavar="URL",
                         help="Upstream proxy URL (http://host:port, socks5://host:port)")
@@ -936,9 +979,15 @@ def main():
     signal.signal(signal.SIGTERM, signal_handler)
 
     parsed = urlparse(args.target)
-    if not parsed.scheme or not parsed.netloc:
-        print(f"[!] Invalid target: {args.target}")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        print(f"[!] Invalid target (need an http:// or https:// URL): {args.target}")
         sys.exit(1)
+
+    if args.server_ip:
+        problem = check_server_ip(args.server_ip, args.allow_private_origin)
+        if problem:
+            print(f"[!] {problem}")
+            sys.exit(1)
 
     if args.server_ip and args.auto_hunt:
         print("[!] --server-ip and --auto-hunt cannot be used together")
@@ -982,9 +1031,13 @@ def main():
     elif args.auto_hunt:
         found = _hunt_origin_ip_verbose(args.target)
         if found:
-            if _ask_connect_proxy(found):
+            answer = _ask_connect_proxy(found)
+            if answer:
                 server_ip = found
                 print(f"[+] Routing traffic -> {server_ip}")
+            elif answer is None:
+                print(f"[!] No answer (stdin closed); not starting. Use --server-ip {found}")
+                sys.exit(1)
             else:
                 print(f"[*] Tip: use --server-ip {found}")
                 sys.exit(0)
@@ -1020,7 +1073,11 @@ def main():
         record_spool_max_mb=max(1, args.record_spool_max_mb),
     )
 
-    orchestrator.start()
+    try:
+        orchestrator.start()
+    except OSError as exc:
+        print(f"[!] Cannot start the proxy on {args.listen_host}:{args.listen_port}: {exc}")
+        sys.exit(1)
     time.sleep(0.8)
 
     print(f"[+] Proxy ready : http://{args.listen_host}:{args.listen_port}")

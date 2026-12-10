@@ -177,7 +177,14 @@ class TLSFingerprinter:
         self,
         identifier: Optional[str] = None
     ) -> Tuple[tls_client.Session, str]:
-        if identifier and identifier in self.identifiers:
+        if identifier is not None:
+            if identifier not in self.identifiers:
+                # Silently substituting a random fingerprint hid typos and made
+                # a pinned profile non-reproducible.
+                raise ValueError(
+                    f"unknown TLS identifier {identifier!r}; "
+                    f"choose one of {sorted(self.identifiers)}"
+                )
             self._last_identifier = identifier
             return self._make_session(identifier), identifier
         chosen = random.choice(self.identifiers)
