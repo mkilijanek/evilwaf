@@ -44,6 +44,9 @@ except ImportError:  # pragma: no cover - optional dependency
     H2_AVAILABLE = False  # pragma: no cover
     _STREAM_DONE_EVENTS = ()  # pragma: no cover
 
+# Hard upper bound on one proxied HTTP/2 connection; idleness ends it sooner.
+H2_MAX_CONNECTION_SECONDS = 6 * 3600.0
+
 try:
     import aioquic  # noqa: F401  # pragma: no cover
     AIOQUIC_AVAILABLE = True
@@ -1329,8 +1332,13 @@ class H2SessionHandler:
         t_server = threading.Thread(target=pump_server, daemon=True)
         t_client.start()
         t_server.start()
-        t_client.join(timeout=120)
-        t_server.join(timeout=120)
+        # A connection ends when a side closes or goes idle (the readers'
+        # timeout), not after a fixed time: SSE, gRPC streams and big downloads
+        # keep it busy for as long as they run. The cap is only a backstop
+        # against a pump stuck in a socket call.
+        deadline = time.monotonic() + H2_MAX_CONNECTION_SECONDS
+        for worker in (t_client, t_server):
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
 
         try:
             client_h2.close()
