@@ -32,8 +32,17 @@ try:
     import h2.events
     import h2.exceptions
     H2_AVAILABLE = True
+    _STREAM_DONE_EVENTS: tuple = tuple(
+        ev
+        for ev in (
+            getattr(getattr(h2, "events", None), "StreamEnded", None),
+            getattr(getattr(h2, "events", None), "StreamReset", None),
+        )
+        if ev is not None
+    )
 except ImportError:  # pragma: no cover - optional dependency
     H2_AVAILABLE = False  # pragma: no cover
+    _STREAM_DONE_EVENTS = ()  # pragma: no cover
 
 try:
     import aioquic  # noqa: F401  # pragma: no cover
@@ -411,6 +420,9 @@ class H2Connection:
         try:
             with self._cond:
                 events = self.conn.receive_data(data)
+                for ev in events:
+                    if isinstance(ev, _STREAM_DONE_EVENTS):
+                        self._forget_if_closed(ev.stream_id)
                 # Window updates and resets change what a waiting sender may do.
                 self._cond.notify_all()
             self._flush(wait=False)
@@ -437,6 +449,7 @@ class H2Connection:
             self.conn.send_headers(stream_id, headers, end_stream=end_stream)
             if end_stream:
                 self._ended.add(stream_id)
+                self._forget_if_closed(stream_id)
         self._flush()
 
     def send_data(
@@ -493,7 +506,18 @@ class H2Connection:
         with self._cond:
             self._ended.add(stream_id)
             self.conn.send_headers(stream_id, headers, end_stream=True)
+            self._forget_if_closed(stream_id)
         self._flush()
+
+    def _forget_if_closed(self, stream_id: int) -> None:
+        """Drop ``stream_id`` from ``_ended`` once h2 reports it closed.
+
+        Ids are never reused on a connection, so a closed stream's entry is
+        pure growth. Call with ``_cond`` held.
+        """
+        stream = self.conn.streams.get(stream_id)
+        if stream is None or stream.closed:
+            self._ended.discard(stream_id)
 
     def end_stream(self, stream_id: int):
         # h2 reports END_STREAM-on-HEADERS both as stream_ended on the header
@@ -502,7 +526,14 @@ class H2Connection:
             if stream_id in self._ended:
                 return
             self._ended.add(stream_id)
-            self.conn.end_stream(stream_id)
+            try:
+                self.conn.end_stream(stream_id)
+            except getattr(h2.exceptions, "StreamClosedError", ()):
+                # Both sides are already done with it; there is nothing left
+                # to end, and nothing to remember.
+                self._ended.discard(stream_id)
+                return
+            self._forget_if_closed(stream_id)
         self._flush()
 
     def acknowledge(self, stream_id: int, length: int):
@@ -905,6 +936,36 @@ class MITMHandshaker:
         self._proxy_rotator = proxy_rotator
         self._policy = destination_policy
 
+    def _open_raw_upstream(self, hostname: str, port: int) -> socket.socket:
+        connect_host = self.override_ip if self.override_ip else hostname
+        if self._policy is not None:
+            self._policy.check(hostname, port, resolve=False)
+            self._policy.check(connect_host, port, resolve=not self._proxy_rotator)
+        if self._proxy_rotator:
+            return self._proxy_rotator.create_connection(connect_host, port, timeout=15)
+        if self._policy is not None:
+            return self._policy.create_connection(connect_host, port, 15)
+        sock = socket.create_connection((connect_host, port), timeout=15)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return sock
+
+    def connect_upstream(self, hostname: str, port: int) -> Optional[ssl.SSLSocket]:
+        """A fresh HTTP/1.1 TLS connection to the origin, or None on failure.
+
+        Used to retry on a new socket: every upstream request goes out with
+        ``Connection: close``, so the first socket is finished by then.
+        """
+        raw = None
+        try:
+            raw = self._open_raw_upstream(hostname, port)
+            ctx = TLSContextFactory.client_context(alpn=["http/1.1"])
+            return ctx.wrap_socket(raw, server_hostname=hostname)
+        except Exception:
+            if raw is not None:
+                with contextlib.suppress(Exception):
+                    raw.close()
+            return None
+
     def perform(self, client_sock: socket.socket, hostname: str, port: int) -> Dict[str, Any]:
         result: Dict[str, Any] = {
             "success": False,
@@ -921,21 +982,10 @@ class MITMHandshaker:
             server_ctx = TLSContextFactory.server_context(cert_path, key_path)
             client_tls = server_ctx.wrap_socket(client_sock, server_side=True)
 
-            connect_host = self.override_ip if self.override_ip else hostname
-            if self._policy is not None:
-                self._policy.check(hostname, port, resolve=False)
-                self._policy.check(connect_host, port, resolve=not self._proxy_rotator)
-            if self._proxy_rotator:
-                server_raw = self._proxy_rotator.create_connection(connect_host, port, timeout=15)
-            elif self._policy is not None:
-                server_raw = self._policy.create_connection(connect_host, port, 15)
-            else:
-                server_raw = socket.create_connection((connect_host, port), timeout=15)
-                server_raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
             client_alpn   = client_tls.selected_alpn_protocol() or "http/1.1"
             upstream_alpn = ["h2", "http/1.1"] if client_alpn == "h2" and H2_AVAILABLE else ["http/1.1"]
 
+            server_raw = self._open_raw_upstream(hostname, port)
             client_ctx = TLSContextFactory.client_context(alpn=upstream_alpn)
             server_tls = client_ctx.wrap_socket(server_raw, server_hostname=hostname)
 
@@ -981,9 +1031,11 @@ class H2SessionHandler:
         advisor: "ResponseAdvisor",
         is_waf_block: Callable,
         record_sink: Callable[[ProxyRecord], None],
+        reconnect: Optional[Callable[[], Optional[Any]]] = None,
     ):
         self.client_tls = client_tls
         self.server_tls = server_tls
+        self._reconnect = reconnect
         self.host = host
         self.port = port
         self.server_alpn = server_alpn
@@ -1363,6 +1415,15 @@ class H2SessionHandler:
                 if decision.delay > 0:
                     time.sleep(decision.delay)
                 try:
+                    fresh = self._reconnect() if self._reconnect else None
+                    if fresh is None:
+                        # No way to open a new upstream socket: the old one
+                        # was sent Connection: close, so resending on it
+                        # cannot work. Keep the first response.
+                        raise OSError("no upstream to retry on")
+                    with contextlib.suppress(Exception):
+                        self.server_tls.close()
+                    self.server_tls = fresh
                     self.server_tls.sendall(raw_to_send)
                     rh2, rb2 = H1Parser.read_message(
                         self.server_tls, timeout=30, response_to=req.method
@@ -1806,6 +1867,9 @@ class Interceptor:
                             advisor=interceptor_ref._advisor,
                             is_waf_block=interceptor_ref._is_waf_block,
                             record_sink=interceptor_ref._append_record,
+                            reconnect=lambda h=remote_host, p=remote_port: (
+                                interceptor_ref._handshaker.connect_upstream(h, p)
+                            ),
                         )
                         handler.handle()
                         try:
@@ -1818,20 +1882,11 @@ class Interceptor:
                             pass
                         return
                     else:
+                        # perform() has already read the client's handshake
+                        # and closed both sockets, so there is nothing left
+                        # to tunnel: opening an upstream connection here only
+                        # leaked it and over-counted https_tunneled.
                         interceptor_ref.https_errors += 1
-                        try:
-                            remote_sock = interceptor_ref._create_upstream_connection(remote_host, remote_port, timeout=15)
-                            interceptor_ref.https_tunneled += 1
-                            interceptor_ref._handle_tunnel(self.request, remote_sock)
-                            try:
-                                remote_sock.close()
-                            except Exception:
-                                pass
-                        except Exception as e:
-                            try:
-                                self.send_error(502, str(e))
-                            except Exception:
-                                pass
                         return
 
                 try:

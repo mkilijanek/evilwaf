@@ -174,7 +174,12 @@ class ProxyIntegrationTest(unittest.TestCase):
                 _ = s.recv(1024)
                 s.close()
                 time.sleep(0.1)
-                self.assertTrue(cconn.called)
+                # The handshake already consumed the client's bytes and closed
+                # both sockets, so no upstream connection may be opened (it
+                # would only leak) and nothing counts as tunnelled.
+                self.assertFalse(cconn.called)
+                self.assertEqual(proxy2.https_errors, 1)
+                self.assertEqual(proxy2.https_tunneled, 0)
             finally:
                 proxy2.stop()
                 echo.stop()

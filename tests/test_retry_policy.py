@@ -54,9 +54,11 @@ class RetryNotDuplicatedOnTheWireTest(unittest.TestCase):
             magic=mock.Mock(), retry_delay=0.0,
             retry_non_idempotent=retry_non_idempotent,
         )
+        second = mock.Mock()
         handler = i.H2SessionHandler(
             client_tls=mock.Mock(),
             server_tls=mock.Mock(),
+            reconnect=lambda: second,
             host="x",
             port=443,
             server_alpn="http/1.1",
@@ -79,8 +81,9 @@ class RetryNotDuplicatedOnTheWireTest(unittest.TestCase):
             i.H1Parser, "read_message",
             side_effect=[(request, b""), (blocked, b""), (ok, b"")],
         ):
+            first = handler.server_tls
             handler._handle_h1_to_h1()
-        return handler.server_tls.sendall.call_count, handler.client_tls.sendall
+        return first.sendall.call_count + second.sendall.call_count, handler.client_tls.sendall
 
     def test_post_is_sent_once_and_the_block_is_returned(self):
         sends, client = self._run("POST")
