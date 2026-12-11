@@ -138,7 +138,11 @@ class ProxyErrorIntegrationTest(unittest.TestCase):
             s2.sendall(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\nHost: x\r\n\r\n")
             out2 = self._recv(s2)
             s2.close()
-            self.assertIn(b"502", out2)
+            # The 200 for CONNECT is already out; a failed handshake just ends
+            # the connection and never reaches for an upstream socket.
+            self.assertIn(b"200", out2)
+            p2._create_upstream_connection.assert_not_called()
+            self.assertEqual(p2.https_errors, 1)
         finally:
             p2.stop()
 

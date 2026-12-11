@@ -159,6 +159,7 @@ class InterceptorH2Test(unittest.TestCase):
         magic = mock.Mock()
         magic.apply.return_value = {"tcp": {"profile": "x"}, "tor": {"active": True}}
         server_tls = mock.Mock()
+        fresh_tls = mock.Mock()
         client_tls = mock.Mock()
 
         handler = i.H2SessionHandler(
@@ -172,6 +173,7 @@ class InterceptorH2Test(unittest.TestCase):
             advisor=advisor,
             is_waf_block=lambda code: code == 403,
             record_sink=mock.Mock(),
+            reconnect=lambda: fresh_tls,
         )
 
         req_raw = b"GET /a HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
@@ -183,6 +185,27 @@ class InterceptorH2Test(unittest.TestCase):
 
         self.assertEqual(len(out), 1)
         self.assertEqual(out[0].response.status_code, 200)
+        # The retry went out on a new socket; the finished one was closed.
+        fresh_tls.sendall.assert_called_once()
+        server_tls.close.assert_called()
+
+    def test_retry_without_a_way_to_reconnect_keeps_the_first_response(self):
+        advisor = mock.Mock()
+        advisor.advise.side_effect = [i.AdvisorDecision(action="retry", delay=0, rotate_ip=False)]
+        server_tls = mock.Mock()
+        handler = i.H2SessionHandler(
+            client_tls=mock.Mock(), server_tls=server_tls, host="example.com", port=443,
+            server_alpn="http/1.1",
+            callbacks={"record": None, "request": None, "response": None},
+            magic=mock.Mock(apply=mock.Mock(return_value={"tcp": {}, "tor": {}})),
+            advisor=advisor, is_waf_block=lambda code: code == 403, record_sink=mock.Mock(),
+        )
+        req_raw = b"GET /a HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"
+        head = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1\r\n\r\n"
+        with mock.patch.object(i.H1Parser, "read_message", side_effect=[(req_raw, b""), (head, b"X"), (b"", b"")]):
+            out = handler._handle_h1_to_h1()
+        self.assertEqual(out[0].response.status_code, 403)
+        server_tls.sendall.assert_called_once()
 
     def test_relay_raw_path(self):
         class _TLS:
