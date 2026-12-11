@@ -111,5 +111,47 @@ class ConnectUpstreamTest(unittest.TestCase):
         sock.setsockopt.assert_called_once()
 
 
+class RelayLifetimeTest(unittest.TestCase):
+    """#204: a busy HTTP/2 connection is not cut after a fixed 120-240 s."""
+
+    def _run(self):
+        joins = []
+
+        class _Spy:
+            def __init__(self, target=None, daemon=None):
+                self._target = target
+
+            def start(self):
+                return None
+
+            def join(self, timeout=None):
+                joins.append(timeout)
+
+        handler = i.H2SessionHandler(
+            client_tls=mock.Mock(), server_tls=mock.Mock(), host="h", port=443,
+            server_alpn="h2", callbacks={"record": None}, magic=mock.Mock(),
+            advisor=mock.Mock(), is_waf_block=lambda c: False, record_sink=mock.Mock(),
+        )
+        endpoint = mock.Mock(closed=False)
+        with mock.patch.object(i, "H2_AVAILABLE", True), \
+                mock.patch.object(i.threading, "Thread", _Spy), \
+                mock.patch.object(handler, "_make_client_h2", return_value=endpoint), \
+                mock.patch.object(handler, "_make_server_h2", return_value=endpoint):
+            handler._handle_h2_to_h2()
+        return joins
+
+    def test_pumps_get_the_backstop_not_120_seconds(self):
+        joins = self._run()
+        self.assertEqual(len(joins), 2)
+        for timeout in joins:
+            self.assertGreater(timeout, 3600)
+            self.assertLessEqual(timeout, i.H2_MAX_CONNECTION_SECONDS)
+
+    def test_backstop_is_shared_not_added_per_pump(self):
+        with mock.patch.object(i, "H2_MAX_CONNECTION_SECONDS", 0.0):
+            joins = self._run()
+        self.assertEqual(joins, [0.0, 0.0])
+
+
 if __name__ == "__main__":
     unittest.main()
