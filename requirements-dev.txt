@@ -3,4 +3,4 @@ mypy==2.4.1
 pip-audit==2.10.1
 ruff==0.17.6
 types-requests==2.33.0.20261030
-uv==0.13.13
+uv==0.13.14
